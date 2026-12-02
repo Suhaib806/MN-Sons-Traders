@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { getDb, hashPasswordSync, verifyPasswordSync } from "./db";
+import { getDb, getPostgresUrl, hashPasswordSync, verifyPasswordSync } from "./db";
 import { timestampPKT } from "./pkt";
 
 export const SESSION_COOKIE_NAME = "egg_erp_session";
@@ -17,23 +17,82 @@ export interface AuthUser {
   is_active: number;
 }
 
+interface SignedSessionPayload {
+  id: number;
+  username: string;
+  email: string;
+  full_name: string;
+  role: "admin" | "staff";
+  permissions: string[];
+  jti: string;
+  exp: number;
+}
+
+function getSigningSecret(): string {
+  return process.env.AUTH_SECRET?.trim() || "mn-sons-egg-erp-session-secret-v1";
+}
+
 function hashToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-export async function createSession(userId: number): Promise<{ token: string; expiresAt: Date }> {
+function signPayload(payload: SignedSessionPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(encoded)
+    .digest("base64url");
+  return `${encoded}.${sig}`;
+}
+
+function verifySignedToken(token: string): SignedSessionPayload | null {
+  const dotIdx = token.lastIndexOf(".");
+  if (dotIdx <= 0) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  const expectedSig = crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(encoded)
+    .digest("base64url");
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as SignedSessionPayload;
+    if (!parsed || typeof parsed.id !== "number" || typeof parsed.exp !== "number") return null;
+    if (parsed.exp < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function createSession(user: AuthUser): Promise<{ token: string; expiresAt: Date }> {
   const db = await getDb();
-  const token = crypto.randomBytes(32).toString("hex");
-  const tokenHash = hashToken(token);
+  const jti = crypto.randomBytes(24).toString("hex");
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000);
   const now = timestampPKT();
 
-  await db.run("DELETE FROM sessions WHERE expires_at < ?", [new Date().toISOString()]);
+  const token = signPayload({
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    full_name: user.full_name,
+    role: user.role,
+    permissions: user.permissions,
+    jti,
+    exp: expiresAt.getTime(),
+  });
 
+  await db.run("DELETE FROM sessions WHERE expires_at < ?", [new Date().toISOString()]);
   await db.run(
     `INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
      VALUES (?, ?, ?, ?)`,
-    [tokenHash, userId, expiresAt.toISOString(), now]
+    [hashToken(jti), user.id, expiresAt.toISOString(), now]
   );
 
   return { token, expiresAt };
@@ -41,7 +100,12 @@ export async function createSession(userId: number): Promise<{ token: string; ex
 
 export async function deleteSession(token: string): Promise<void> {
   const db = await getDb();
-  await db.run("DELETE FROM sessions WHERE token_hash = ?", [hashToken(token)]);
+  const payload = verifySignedToken(token);
+  if (payload?.jti) {
+    await db.run("DELETE FROM sessions WHERE token_hash = ?", [hashToken(payload.jti)]);
+  } else {
+    await db.run("DELETE FROM sessions WHERE token_hash = ?", [hashToken(token)]);
+  }
 }
 
 export async function authenticateCredentials(
@@ -92,9 +156,58 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   if (!token) return null;
 
+  const payload = verifySignedToken(token);
+  if (!payload) return null;
+
   const db = await getDb();
-  const tokenHash = hashToken(token);
-  const row = await db.get<{
+
+  // When backed by shared PostgreSQL, verify active session & fresh user status in DB
+  if (getPostgresUrl()) {
+    const row = await db.get<{
+      id: number;
+      username: string;
+      email: string;
+      full_name: string;
+      role: "admin" | "staff";
+      permissions: string;
+      is_active: number;
+      expires_at: string;
+    }>(
+      `SELECT u.id, u.username, u.email, u.full_name, u.role, u.permissions, u.is_active, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?
+       LIMIT 1`,
+      [hashToken(payload.jti)]
+    );
+
+    if (!row || !row.is_active) return null;
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      await db.run("DELETE FROM sessions WHERE token_hash = ?", [hashToken(payload.jti)]);
+      return null;
+    }
+
+    let perms: string[] = [];
+    try {
+      perms = JSON.parse(row.permissions || "[]");
+    } catch {
+      perms = [];
+    }
+
+    return {
+      id: row.id,
+      username: row.username,
+      email: row.email,
+      full_name: row.full_name,
+      role: row.role,
+      permissions: perms,
+      is_active: row.is_active,
+    };
+  }
+
+  // On SQLite (including Vercel /tmp stateless serverless containers), trust the HMAC-verified cookie
+  // and refresh user details if present in this container's DB.
+  const dbUser = await db.get<{
     id: number;
     username: string;
     email: string;
@@ -102,37 +215,38 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
     role: "admin" | "staff";
     permissions: string;
     is_active: number;
-    expires_at: string;
   }>(
-    `SELECT u.id, u.username, u.email, u.full_name, u.role, u.permissions, u.is_active, s.expires_at
-     FROM sessions s
-     JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ?
-     LIMIT 1`,
-    [tokenHash]
+    "SELECT id, username, email, full_name, role, permissions, is_active FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+    [payload.username]
   );
 
-  if (!row || !row.is_active) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) {
-    await db.run("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
-    return null;
-  }
-
-  let perms: string[] = [];
-  try {
-    perms = JSON.parse(row.permissions || "[]");
-  } catch {
-    perms = [];
+  if (dbUser) {
+    if (!dbUser.is_active) return null;
+    let perms: string[] = [];
+    try {
+      perms = JSON.parse(dbUser.permissions || "[]");
+    } catch {
+      perms = payload.permissions;
+    }
+    return {
+      id: dbUser.id,
+      username: dbUser.username,
+      email: dbUser.email,
+      full_name: dbUser.full_name,
+      role: dbUser.role,
+      permissions: perms,
+      is_active: dbUser.is_active,
+    };
   }
 
   return {
-    id: row.id,
-    username: row.username,
-    email: row.email,
-    full_name: row.full_name,
-    role: row.role,
-    permissions: perms,
-    is_active: row.is_active,
+    id: payload.id,
+    username: payload.username,
+    email: payload.email,
+    full_name: payload.full_name,
+    role: payload.role,
+    permissions: payload.permissions,
+    is_active: 1,
   };
 }
 

@@ -20,7 +20,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Invalid username or password." }, { status: 401 });
     }
 
-    const { token, expiresAt } = await createSession(user.id);
+    const { token, expiresAt } = await createSession(user);
     await writeAuditLog({
       userId: user.id,
       username: user.username,

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -72,6 +73,9 @@ export function getPostgresUrl(): string | null {
 export function getDbPath(): string {
   if (process.env.EGG_DB_PATH) {
     return path.resolve(process.env.EGG_DB_PATH);
+  }
+  if (process.env.VERCEL === "1" || process.env.VERCEL === "true") {
+    return path.join(os.tmpdir(), "egg-sales.db");
   }
   return path.join(process.cwd(), "data", "egg-sales.db");
 }
@@ -617,14 +621,7 @@ async function getRootDb(): Promise<DbClient> {
     return wrapper;
   }
 
-  // On Vercel without DATABASE_URL, fail with a clear actionable setup message instead of EROFS
-  if (process.env.VERCEL === "1") {
-    throw new Error(
-      "Database not configured on Vercel. Please add DATABASE_URL (your Supabase or Neon PostgreSQL connection string) in Vercel Project Settings → Environment Variables and redeploy."
-    );
-  }
-
-  // Local offline SQLite fallback
+  // SQLite fallback (local data/egg-sales.db, or /tmp/egg-sales.db on Vercel when DATABASE_URL is not set)
   const dbPath = getDbPath();
   if (!globalThis.__eggSqliteDb || globalThis.__eggSqlitePath !== dbPath) {
     const dir = path.dirname(dbPath);
