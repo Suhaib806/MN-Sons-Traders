@@ -13,7 +13,7 @@ export async function DELETE(
     const { id } = await context.params;
     const body = await req.json().catch(() => ({}));
     const reason = String(body.reason || "Cancelled by user").trim();
-    const res = cancelPayment(Number(id), reason, { id: auth.user.id, username: auth.user.username });
+    const res = await cancelPayment(Number(id), reason, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(res);
   } catch (err) {
     return NextResponse.json(

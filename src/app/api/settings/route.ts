@@ -30,16 +30,14 @@ export async function GET() {
   const auth = await requireAuth("settings");
   if (auth.error) return auth.error;
 
-  const db = getDb();
-  const settings = getSettings(db);
-  const auditLogs = db
-    .prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100")
-    .all();
+  const db = await getDb();
+  const settings = await getSettings(db);
+  const auditLogs = await db.query("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100");
 
   return NextResponse.json({
     settings,
     auditLogs,
-    hasDemoData: hasDemoData(),
+    hasDemoData: await hasDemoData(),
   });
 }
 
@@ -57,39 +55,40 @@ export async function PUT(req: Request) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid settings" }, { status: 400 });
     }
     const d = parsed.data;
-    const db = getDb();
-    db.prepare(`
-      UPDATE business_settings SET
+    const db = await getDb();
+    await db.run(
+      `UPDATE business_settings SET
         business_name = ?, business_logo = ?, business_address = ?, phone = ?,
         currency = ?, invoice_prefix = ?, purchase_prefix = ?,
         next_invoice_number = ?, next_purchase_number = ?,
         default_tray_eggs = ?, default_carton_trays = ?, low_stock_threshold_eggs = ?,
         allow_negative_stock_override = ?, payment_methods = ?, expense_categories = ?,
         date_format = ?, language = ?, receipt_footer = ?, updated_at = ?
-      WHERE id = 1
-    `).run(
-      d.business_name.trim(),
-      d.business_logo,
-      d.business_address.trim(),
-      d.phone.trim(),
-      d.currency,
-      d.invoice_prefix.trim().toUpperCase(),
-      d.purchase_prefix.trim().toUpperCase(),
-      d.next_invoice_number,
-      d.next_purchase_number,
-      d.default_tray_eggs,
-      d.default_carton_trays,
-      d.low_stock_threshold_eggs,
-      d.allow_negative_stock_override ? 1 : 0,
-      JSON.stringify(d.payment_methods),
-      JSON.stringify(d.expense_categories),
-      d.date_format,
-      d.language,
-      d.receipt_footer.trim(),
-      timestampPKT()
+      WHERE id = 1`,
+      [
+        d.business_name.trim(),
+        d.business_logo,
+        d.business_address.trim(),
+        d.phone.trim(),
+        d.currency,
+        d.invoice_prefix.trim().toUpperCase(),
+        d.purchase_prefix.trim().toUpperCase(),
+        d.next_invoice_number,
+        d.next_purchase_number,
+        d.default_tray_eggs,
+        d.default_carton_trays,
+        d.low_stock_threshold_eggs,
+        d.allow_negative_stock_override ? 1 : 0,
+        JSON.stringify(d.payment_methods),
+        JSON.stringify(d.expense_categories),
+        d.date_format,
+        d.language,
+        d.receipt_footer.trim(),
+        timestampPKT(),
+      ]
     );
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: auth.user.id,
       username: auth.user.username,
       action: "UPDATE_SETTINGS",
@@ -98,7 +97,7 @@ export async function PUT(req: Request) {
       details: { business_name: d.business_name, default_carton_trays: d.default_carton_trays },
     });
 
-    return NextResponse.json({ ok: true, settings: getSettings(db) });
+    return NextResponse.json({ ok: true, settings: await getSettings(db) });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to save settings" },

@@ -23,7 +23,7 @@ export async function GET(req: Request) {
   const start = searchParams.get("start") || "";
   const end = searchParams.get("end") || "";
 
-  const db = getDb();
+  const db = await getDb();
   const where: string[] = ["status = 'active'"];
   const params: (string | number)[] = [];
 
@@ -37,28 +37,43 @@ export async function GET(req: Request) {
   }
   const whereSql = `WHERE ${where.join(" AND ")}`;
 
-  const expenses = db
-    .prepare(`SELECT * FROM expenses ${whereSql} ORDER BY expense_date DESC, id DESC LIMIT 300`)
-    .all(...params);
+  const expenses = await db.query(
+    `SELECT * FROM expenses ${whereSql} ORDER BY expense_date DESC, id DESC LIMIT 300`,
+    params
+  );
 
-  const byCategory = db
-    .prepare(
-      `SELECT category, COUNT(*) AS count, ROUND(COALESCE(SUM(amount), 0), 2) AS total
-       FROM expenses ${whereSql}
-       GROUP BY category ORDER BY total DESC`
-    )
-    .all(...params);
+  const byCategoryRaw = await db.query<{ category: string; count: number; total: number }>(
+    `SELECT category, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total
+     FROM expenses ${whereSql}
+     GROUP BY category ORDER BY total DESC`,
+    params
+  );
+  const byCategory = byCategoryRaw.map((r) => ({
+    ...r,
+    count: Number(r.count),
+    total: roundMoney(Number(r.total)),
+  }));
 
   const today = todayPKT();
   const monthStart = `${today.slice(0, 7)}-01`;
-  const summary = db
-    .prepare(
-      `SELECT
-        ROUND(COALESCE((SELECT SUM(amount) FROM expenses WHERE status = 'active' AND expense_date = ?), 0), 2) AS today_total,
-        ROUND(COALESCE((SELECT SUM(amount) FROM expenses WHERE status = 'active' AND expense_date BETWEEN ? AND ?), 0), 2) AS month_total,
-        ROUND(COALESCE((SELECT SUM(amount) FROM expenses ${whereSql}), 0), 2) AS filtered_total`
-    )
-    .get(today, monthStart, today, ...params);
+  const todayRow = await db.get<{ total: number }>(
+    "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE status = 'active' AND expense_date = ?",
+    [today]
+  );
+  const monthRow = await db.get<{ total: number }>(
+    "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE status = 'active' AND expense_date BETWEEN ? AND ?",
+    [monthStart, today]
+  );
+  const filteredRow = await db.get<{ total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total FROM expenses ${whereSql}`,
+    params
+  );
+
+  const summary = {
+    today_total: roundMoney(Number(todayRow?.total || 0)),
+    month_total: roundMoney(Number(monthRow?.total || 0)),
+    filtered_total: roundMoney(Number(filteredRow?.total || 0)),
+  };
 
   return NextResponse.json({ expenses, byCategory, summary });
 }
@@ -74,13 +89,11 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid expense" }, { status: 400 });
     }
     const d = parsed.data;
-    const db = getDb();
-    const res = db
-      .prepare(
-        `INSERT INTO expenses (expense_date, category, description, amount, payment_method, notes, status, is_demo, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`
-      )
-      .run(
+    const db = await getDb();
+    const id = await db.insert(
+      `INSERT INTO expenses (expense_date, category, description, amount, payment_method, notes, status, is_demo, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`,
+      [
         d.expense_date || todayPKT(),
         d.category,
         d.description.trim(),
@@ -88,10 +101,10 @@ export async function POST(req: Request) {
         d.payment_method,
         d.notes.trim(),
         auth.user.id,
-        timestampPKT()
-      );
-    const id = Number(res.lastInsertRowid);
-    writeAuditLog({
+        timestampPKT(),
+      ]
+    );
+    await writeAuditLog({
       userId: auth.user.id,
       username: auth.user.username,
       action: "CREATE_EXPENSE",
@@ -116,9 +129,9 @@ export async function DELETE(req: Request) {
   const id = Number(searchParams.get("id") || 0);
   if (!id) return NextResponse.json({ error: "Expense ID required" }, { status: 400 });
 
-  const db = getDb();
-  db.prepare("UPDATE expenses SET status = 'cancelled' WHERE id = ?").run(id);
-  writeAuditLog({
+  const db = await getDb();
+  await db.run("UPDATE expenses SET status = 'cancelled' WHERE id = ?", [id]);
+  await writeAuditLog({
     userId: auth.user.id,
     username: auth.user.username,
     action: "CANCEL_EXPENSE",

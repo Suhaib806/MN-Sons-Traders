@@ -29,7 +29,7 @@ export async function GET(req: Request) {
   const start = searchParams.get("start") || "";
   const end = searchParams.get("end") || "";
 
-  const db = getDb();
+  const db = await getDb();
   const where: string[] = [];
   const params: (string | number)[] = [];
   if (type) {
@@ -42,34 +42,32 @@ export async function GET(req: Request) {
   }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-  const records = db
-    .prepare(
-      `SELECT r.*,
-              ec.name AS category_name,
-              c.shop_name AS customer_name,
-              sup.name AS supplier_name,
-              s.invoice_number AS sale_invoice_number
-       FROM returns r
-       JOIN egg_categories ec ON ec.id = r.category_id
-       LEFT JOIN customers c ON c.id = r.customer_id
-       LEFT JOIN suppliers sup ON sup.id = r.supplier_id
-       LEFT JOIN sales s ON s.id = r.original_sale_id
-       ${whereSql}
-       ORDER BY r.return_date DESC, r.id DESC
-       LIMIT 200`
-    )
-    .all(...params);
+  const records = await db.query(
+    `SELECT r.*,
+            ec.name AS category_name,
+            c.shop_name AS customer_name,
+            sup.name AS supplier_name,
+            s.invoice_number AS sale_invoice_number
+     FROM returns r
+     JOIN egg_categories ec ON ec.id = r.category_id
+     LEFT JOIN customers c ON c.id = r.customer_id
+     LEFT JOIN suppliers sup ON sup.id = r.supplier_id
+     LEFT JOIN sales s ON s.id = r.original_sale_id
+     ${whereSql}
+     ORDER BY r.return_date DESC, r.id DESC
+     LIMIT 200`,
+    params
+  );
 
-  const summary = db
-    .prepare(
-      `SELECT
-        COALESCE(SUM(CASE WHEN return_type = 'customer_return' AND status = 'active' THEN total_eggs ELSE 0 END), 0) AS customer_return_eggs,
-        COALESCE(SUM(CASE WHEN return_type = 'customer_return' AND status = 'active' THEN refund_amount ELSE 0 END), 0) AS customer_refunds,
-        COALESCE(SUM(CASE WHEN return_type IN ('damaged', 'expired') AND status = 'active' THEN total_eggs ELSE 0 END), 0) AS damaged_eggs,
-        COALESCE(SUM(CASE WHEN return_type IN ('damaged', 'expired') AND status = 'active' THEN total_cost ELSE 0 END), 0) AS damaged_cost
-       FROM returns r ${whereSql}`
-    )
-    .get(...params);
+  const summary = await db.get(
+    `SELECT
+      COALESCE(SUM(CASE WHEN return_type = 'customer_return' AND status = 'active' THEN total_eggs ELSE 0 END), 0) AS customer_return_eggs,
+      COALESCE(SUM(CASE WHEN return_type = 'customer_return' AND status = 'active' THEN refund_amount ELSE 0 END), 0) AS customer_refunds,
+      COALESCE(SUM(CASE WHEN return_type IN ('damaged', 'expired') AND status = 'active' THEN total_eggs ELSE 0 END), 0) AS damaged_eggs,
+      COALESCE(SUM(CASE WHEN return_type IN ('damaged', 'expired') AND status = 'active' THEN total_cost ELSE 0 END), 0) AS damaged_cost
+     FROM returns r ${whereSql}`,
+    params
+  );
 
   return NextResponse.json({ records, summary });
 }
@@ -84,7 +82,7 @@ export async function POST(req: Request) {
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid return data" }, { status: 400 });
     }
-    const result = createReturnOrDamage(parsed.data, { id: auth.user.id, username: auth.user.username });
+    const result = await createReturnOrDamage(parsed.data, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
     return NextResponse.json(

@@ -12,23 +12,21 @@ export async function GET(
 
   const { id } = await context.params;
   const purchaseId = Number(id);
-  const db = getDb();
-  const purchase = db
-    .prepare(
-      `SELECT p.*, s.name AS supplier_name, s.business_name, s.phone AS supplier_phone
-       FROM purchases p JOIN suppliers s ON s.id = p.supplier_id
-       WHERE p.id = ?`
-    )
-    .get(purchaseId);
+  const db = await getDb();
+  const purchase = await db.get(
+    `SELECT p.*, s.name AS supplier_name, s.business_name, s.phone AS supplier_phone
+     FROM purchases p JOIN suppliers s ON s.id = p.supplier_id
+     WHERE p.id = ?`,
+    [purchaseId]
+  );
   if (!purchase) return NextResponse.json({ error: "Purchase not found" }, { status: 404 });
 
-  const items = db
-    .prepare(
-      `SELECT pi.*, c.name AS category_name
-       FROM purchase_items pi JOIN egg_categories c ON c.id = pi.category_id
-       WHERE pi.purchase_id = ?`
-    )
-    .all(purchaseId);
+  const items = await db.query(
+    `SELECT pi.*, c.name AS category_name
+     FROM purchase_items pi JOIN egg_categories c ON c.id = pi.category_id
+     WHERE pi.purchase_id = ?`,
+    [purchaseId]
+  );
 
   return NextResponse.json({ purchase, items });
 }
@@ -44,7 +42,7 @@ export async function DELETE(
     const { id } = await context.params;
     const body = await req.json().catch(() => ({}));
     const reason = String(body.reason || "Cancelled by user").trim();
-    const res = cancelPurchase(Number(id), reason, { id: auth.user.id, username: auth.user.username });
+    const res = await cancelPurchase(Number(id), reason, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(res);
   } catch (err) {
     return NextResponse.json(

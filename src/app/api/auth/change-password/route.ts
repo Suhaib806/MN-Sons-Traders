@@ -18,16 +18,17 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid input" }, { status: 400 });
   }
 
-  const db = getDb();
-  const row = db.prepare("SELECT password_hash FROM users WHERE id = ?").get(auth.user.id) as {
-    password_hash: string;
-  };
-  if (!verifyPasswordSync(parsed.data.currentPassword, row.password_hash)) {
+  const db = await getDb();
+  const row = await db.get<{ password_hash: string }>(
+    "SELECT password_hash FROM users WHERE id = ?",
+    [auth.user.id]
+  );
+  if (!row || !verifyPasswordSync(parsed.data.currentPassword, row.password_hash)) {
     return NextResponse.json({ error: "Current password is incorrect." }, { status: 400 });
   }
 
-  updateUserPassword(auth.user.id, parsed.data.newPassword);
-  writeAuditLog({
+  await updateUserPassword(auth.user.id, parsed.data.newPassword);
+  await writeAuditLog({
     userId: auth.user.id,
     username: auth.user.username,
     action: "CHANGE_PASSWORD",

@@ -21,15 +21,13 @@ export async function GET() {
   const auth = await requireAuth("stock_adjustments");
   if (auth.error) return auth.error;
 
-  const db = getDb();
-  const adjustments = db
-    .prepare(
-      `SELECT a.*, c.name AS category_name, c.tray_eggs, c.carton_trays
-       FROM stock_adjustments a
-       JOIN egg_categories c ON c.id = a.category_id
-       ORDER BY a.id DESC LIMIT 200`
-    )
-    .all();
+  const db = await getDb();
+  const adjustments = await db.query(
+    `SELECT a.*, c.name AS category_name, c.tray_eggs, c.carton_trays
+     FROM stock_adjustments a
+     JOIN egg_categories c ON c.id = a.category_id
+     ORDER BY a.id DESC LIMIT 200`
+  );
 
   return NextResponse.json({ adjustments });
 }
@@ -44,7 +42,7 @@ export async function POST(req: Request) {
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid adjustment" }, { status: 400 });
     }
-    const result = createStockAdjustment(parsed.data, {
+    const result = await createStockAdjustment(parsed.data, {
       id: auth.user.id,
       username: auth.user.username,
     });

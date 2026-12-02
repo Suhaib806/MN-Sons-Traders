@@ -33,29 +33,27 @@ export async function GET(
 
   const { id } = await context.params;
   const saleId = Number(id);
-  const db = getDb();
+  const db = await getDb();
 
-  const sale = db
-    .prepare(
-      `SELECT s.*, c.shop_name, c.owner_name, c.phone AS customer_phone, c.address AS customer_address, c.area AS customer_area, c.city AS customer_city
-       FROM sales s
-       JOIN customers c ON c.id = s.customer_id
-       WHERE s.id = ?`
-    )
-    .get(saleId);
+  const sale = await db.get(
+    `SELECT s.*, c.shop_name, c.owner_name, c.phone AS customer_phone, c.address AS customer_address, c.area AS customer_area, c.city AS customer_city
+     FROM sales s
+     JOIN customers c ON c.id = s.customer_id
+     WHERE s.id = ?`,
+    [saleId]
+  );
   if (!sale) return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
 
-  const items = db
-    .prepare(
-      `SELECT si.*, ec.name AS category_name, ec.urdu_name
-       FROM sale_items si
-       JOIN egg_categories ec ON ec.id = si.category_id
-       WHERE si.sale_id = ?
-       ORDER BY si.id ASC`
-    )
-    .all(saleId);
+  const items = await db.query(
+    `SELECT si.*, ec.name AS category_name, ec.urdu_name
+     FROM sale_items si
+     JOIN egg_categories ec ON ec.id = si.category_id
+     WHERE si.sale_id = ?
+     ORDER BY si.id ASC`,
+    [saleId]
+  );
 
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
 
   return NextResponse.json({ sale, items, settings });
 }
@@ -74,7 +72,7 @@ export async function PUT(
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid invoice update" }, { status: 400 });
     }
-    const result = editSale(Number(id), parsed.data, { id: auth.user.id, username: auth.user.username });
+    const result = await editSale(Number(id), parsed.data, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(result);
   } catch (err) {
     return NextResponse.json(
@@ -95,7 +93,7 @@ export async function DELETE(
     const { id } = await context.params;
     const body = await req.json().catch(() => ({}));
     const reason = String(body.reason || "Cancelled by user").trim();
-    const res = cancelSale(Number(id), reason, { id: auth.user.id, username: auth.user.username });
+    const res = await cancelSale(Number(id), reason, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(res);
   } catch (err) {
     return NextResponse.json(

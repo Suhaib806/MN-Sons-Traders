@@ -28,10 +28,8 @@ export async function GET(req: Request) {
   const movementType = searchParams.get("type") || "";
   const limit = Math.min(200, Number(searchParams.get("limit") || 100));
 
-  const db = getDb();
-  const categories = db
-    .prepare("SELECT * FROM egg_categories ORDER BY sort_order ASC, id ASC")
-    .all() as Array<{
+  const db = await getDb();
+  const categories = await db.query<{
     id: number;
     name: string;
     urdu_name: string;
@@ -44,18 +42,19 @@ export async function GET(req: Request) {
     current_stock_eggs: number;
     avg_cost_per_egg: number;
     is_active: number;
-  }>;
+  }>("SELECT * FROM egg_categories ORDER BY sort_order ASC, id ASC");
 
   const enrichedCategories = categories.map((c) => {
-    const bd = breakdownEggs(c.current_stock_eggs, {
-      trayEggs: c.tray_eggs,
-      cartonTrays: c.carton_trays,
-    });
-    const valuation = roundMoney(Math.max(0, c.current_stock_eggs) * c.avg_cost_per_egg);
-    const isLow = c.is_active === 1 && c.current_stock_eggs <= c.low_stock_threshold_eggs;
+    const stockEggs = Number(c.current_stock_eggs);
+    const trayEggs = Number(c.tray_eggs);
+    const cartonTrays = Number(c.carton_trays);
+    const bd = breakdownEggs(stockEggs, { trayEggs, cartonTrays });
+    const valuation = roundMoney(Math.max(0, stockEggs) * Number(c.avg_cost_per_egg));
+    const isLow = Number(c.is_active) === 1 && stockEggs <= Number(c.low_stock_threshold_eggs);
     return {
       ...c,
-      eggs_per_carton: c.tray_eggs * c.carton_trays,
+      current_stock_eggs: stockEggs,
+      eggs_per_carton: trayEggs * cartonTrays,
       breakdown: bd,
       valuation,
       is_low_stock: isLow,
@@ -74,16 +73,15 @@ export async function GET(req: Request) {
   }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-  const movements = db
-    .prepare(
-      `SELECT m.*, c.name AS category_name, c.tray_eggs, c.carton_trays
-       FROM stock_movements m
-       JOIN egg_categories c ON c.id = m.category_id
-       ${whereSql}
-       ORDER BY m.id DESC
-       LIMIT ?`
-    )
-    .all(...params, limit);
+  const movements = await db.query(
+    `SELECT m.*, c.name AS category_name, c.tray_eggs, c.carton_trays
+     FROM stock_movements m
+     JOIN egg_categories c ON c.id = m.category_id
+     ${whereSql}
+     ORDER BY m.id DESC
+     LIMIT ?`,
+    [...params, limit]
+  );
 
   const totalEggs = enrichedCategories.reduce((s, c) => s + (c.is_active ? c.current_stock_eggs : 0), 0);
   const totalValuation = roundMoney(
@@ -114,18 +112,16 @@ export async function POST(req: Request) {
     const d = parsed.data;
     const now = timestampPKT();
 
-    const id = withTransaction((db) => {
+    const id = await withTransaction(async (db) => {
       const avgEgg = roundRate(d.default_purchase_rate_tray / d.tray_eggs);
-      const res = db
-        .prepare(
-          `INSERT INTO egg_categories (
-            name, urdu_name, description, tray_eggs, carton_trays,
-            default_purchase_rate_tray, default_selling_rate_tray,
-            low_stock_threshold_eggs, current_stock_eggs, avg_cost_per_egg,
-            is_active, sort_order, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 10, ?, ?)`
-        )
-        .run(
+      const catId = await db.insert(
+        `INSERT INTO egg_categories (
+          name, urdu_name, description, tray_eggs, carton_trays,
+          default_purchase_rate_tray, default_selling_rate_tray,
+          low_stock_threshold_eggs, current_stock_eggs, avg_cost_per_egg,
+          is_active, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 10, ?, ?)`,
+        [
           d.name.trim(),
           d.urdu_name.trim(),
           d.description.trim(),
@@ -137,9 +133,9 @@ export async function POST(req: Request) {
           avgEgg,
           d.is_active ? 1 : 0,
           now,
-          now
-        );
-      const catId = Number(res.lastInsertRowid);
+          now,
+        ]
+      );
 
       const units: Array<{ u: "carton" | "tray" | "dozen" | "piece"; eggs: number; label: string }> = [
         { u: "carton", eggs: d.tray_eggs * d.carton_trays, label: "Carton" },
@@ -147,24 +143,24 @@ export async function POST(req: Request) {
         { u: "dozen", eggs: 12, label: "Dozen" },
         { u: "piece", eggs: 1, label: "Piece" },
       ];
-      const insProd = db.prepare(`
-        INSERT INTO products (category_id, name, unit_type, eggs_per_unit, purchase_rate, selling_rate, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-      `);
       for (const u of units) {
-        insProd.run(
-          catId,
-          `${d.name.trim()} (${u.label})`,
-          u.u,
-          u.eggs,
-          roundMoney((d.default_purchase_rate_tray / d.tray_eggs) * u.eggs),
-          roundMoney((d.default_selling_rate_tray / d.tray_eggs) * u.eggs),
-          now,
-          now
+        await db.run(
+          `INSERT INTO products (category_id, name, unit_type, eggs_per_unit, purchase_rate, selling_rate, is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          [
+            catId,
+            `${d.name.trim()} (${u.label})`,
+            u.u,
+            u.eggs,
+            roundMoney((d.default_purchase_rate_tray / d.tray_eggs) * u.eggs),
+            roundMoney((d.default_selling_rate_tray / d.tray_eggs) * u.eggs),
+            now,
+            now,
+          ]
         );
       }
 
-      writeAuditLog({
+      await writeAuditLog({
         userId: auth.user.id,
         username: auth.user.username,
         action: "CREATE_CATEGORY",
@@ -179,7 +175,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ id, ok: true }, { status: 201 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Failed to create category";
-    return NextResponse.json({ error: msg.includes("UNIQUE") ? "Category name already exists." : msg }, { status: 400 });
+    return NextResponse.json(
+      { error: /unique|duplicate/i.test(msg) ? "Category name already exists." : msg },
+      { status: 400 }
+    );
   }
 }
 
@@ -196,51 +195,51 @@ export async function PATCH(req: Request) {
     const d = parsed.data;
     const now = timestampPKT();
 
-    withTransaction((db) => {
-      db.prepare(`
-        UPDATE egg_categories SET
+    await withTransaction(async (db) => {
+      await db.run(
+        `UPDATE egg_categories SET
           name = ?, urdu_name = ?, description = ?, tray_eggs = ?, carton_trays = ?,
           default_purchase_rate_tray = ?, default_selling_rate_tray = ?,
           low_stock_threshold_eggs = ?, is_active = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        d.name.trim(),
-        d.urdu_name.trim(),
-        d.description.trim(),
-        d.tray_eggs,
-        d.carton_trays,
-        d.default_purchase_rate_tray,
-        d.default_selling_rate_tray,
-        d.low_stock_threshold_eggs,
-        d.is_active ? 1 : 0,
-        now,
-        d.id!
+        WHERE id = ?`,
+        [
+          d.name.trim(),
+          d.urdu_name.trim(),
+          d.description.trim(),
+          d.tray_eggs,
+          d.carton_trays,
+          d.default_purchase_rate_tray,
+          d.default_selling_rate_tray,
+          d.low_stock_threshold_eggs,
+          d.is_active ? 1 : 0,
+          now,
+          d.id!,
+        ]
       );
 
-      // Sync products table rates & unit sizes
       const units: Array<{ u: "carton" | "tray" | "dozen" | "piece"; eggs: number; label: string }> = [
         { u: "carton", eggs: d.tray_eggs * d.carton_trays, label: "Carton" },
         { u: "tray", eggs: d.tray_eggs, label: "Tray" },
         { u: "dozen", eggs: 12, label: "Dozen" },
         { u: "piece", eggs: 1, label: "Piece" },
       ];
-      const updProd = db.prepare(`
-        UPDATE products SET name = ?, eggs_per_unit = ?, purchase_rate = ?, selling_rate = ?, updated_at = ?
-        WHERE category_id = ? AND unit_type = ?
-      `);
       for (const u of units) {
-        updProd.run(
-          `${d.name.trim()} (${u.label})`,
-          u.eggs,
-          roundMoney((d.default_purchase_rate_tray / d.tray_eggs) * u.eggs),
-          roundMoney((d.default_selling_rate_tray / d.tray_eggs) * u.eggs),
-          now,
-          d.id!,
-          u.u
+        await db.run(
+          `UPDATE products SET name = ?, eggs_per_unit = ?, purchase_rate = ?, selling_rate = ?, updated_at = ?
+           WHERE category_id = ? AND unit_type = ?`,
+          [
+            `${d.name.trim()} (${u.label})`,
+            u.eggs,
+            roundMoney((d.default_purchase_rate_tray / d.tray_eggs) * u.eggs),
+            roundMoney((d.default_selling_rate_tray / d.tray_eggs) * u.eggs),
+            now,
+            d.id!,
+            u.u,
+          ]
         );
       }
 
-      writeAuditLog({
+      await writeAuditLog({
         userId: auth.user.id,
         username: auth.user.username,
         action: "UPDATE_CATEGORY",

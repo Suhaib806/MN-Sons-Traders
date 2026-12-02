@@ -1,35 +1,37 @@
 # Egg Distribution & Sale Point Management System (Pakistan)
 
-A complete, production-ready **Egg Wholesale & Retail Distribution ERP / POS** built with **Next.js (App Router)**, **TypeScript**, **Tailwind CSS**, **Recharts**, **jsPDF**, **SheetJS (Excel)**, and **SQLite (built-in Node.js `node:sqlite`)** with a complete **Supabase PostgreSQL + Row Level Security (RLS)** cloud migration included.
+A complete, production-ready **Egg Wholesale & Retail Distribution ERP / POS** built with **Next.js (App Router)**, **TypeScript**, **Tailwind CSS**, **Recharts**, **jsPDF**, **SheetJS (Excel)**, and **PostgreSQL (`pg` — ready for Vercel + Supabase / Neon)** with automatic offline **SQLite** fallback for local shop PCs.
 
-## Key Features
-- **Pakistan-Ready Defaults**: PKR currency (`Rs.`), Pakistan Standard Time (`Asia/Karachi` / PKT), `DD-MM-YYYY` date display, Easypaisa / JazzCash / Bank Transfer / Cash methods, English UI with Urdu (`اردو`) RTL-ready architecture.
-- **Normalized Individual-Egg Inventory Engine**: Tracks Small, Medium, Large, Jumbo, Desi, and custom egg categories internally in individual eggs with configurable Tray (default 30 eggs) and Carton (default 12 trays = 360 eggs) sizes, weighted-average cost per egg, low-stock alerts, and full movement history.
-- **Ultra-Fast Sales & Billing POS**: Multi-category invoice entry, automatic Subtotal / Discount / Previous Balance / Total Payable / Remaining Balance calculations, keyboard shortcuts (`Alt+A`, `Ctrl+Enter`), Edit & Cancel with automatic stock and ledger reversals, A4 & 80mm Thermal printing, PDF download, and WhatsApp bill sharing.
-- **Suppliers, Purchases & Payables**: Multi-unit purchase recording (Cartons/Trays/Dozens/Eggs), automatic landed cost per egg/tray/dozen, supplier ledgers, and supplier payments.
-- **Shop Accounts, Recovery & Financial Ledgers**: Independent account & running ledger for every retail shop, overdue detection, daily recovery collection with printable receipts, and PDF/Excel statement exports.
-- **Returns, Damaged Eggs & Expenses**: Customer returns (restocks only when marked saleable), broken/expired egg loss tracking, supplier returns, and daily business expense tracking.
-- **True COGS Profit & Loss Reports**: Inventory-cost-based Gross & Net Profit (not cash-in minus cash-out), Cash Flow, Category Margin, Customer Aging, and Stock Valuation reports with Print, PDF, and Excel exports.
-- **Authentication, RBAC & Audit Logs**: Secure scrypt password hashing, HTTP-only session cookies, Admin/Staff role permissions, and full audit trail.
+## Deploying on Vercel (Important!)
 
-## Quick Start
+Vercel serverless functions have a read-only filesystem and do not keep local SQLite files. To run on Vercel with permanent cloud storage and working login:
+
+1. Create a free PostgreSQL database on **Supabase** (https://supabase.com) or **Neon** (https://neon.tech) — or add **Neon / Supabase** directly from the **Vercel Marketplace → Storage** tab.
+2. Copy your PostgreSQL connection string (in Supabase: **Connect → Session pooler / Transaction pooler URI**; replace `[YOUR-PASSWORD]` with your database password).
+3. In your Vercel project go to **Settings → Environment Variables**, add:
+   - Name: `DATABASE_URL`
+   - Value: `postgresql://...`
+4. Click **Deployments → Redeploy**.
+
+On the first login or page load, the app **automatically creates all 19 PostgreSQL tables, default egg categories, business settings, and default user accounts** — no manual SQL import required. (An optional Supabase RLS migration is also included in `supabase/migrations/001_initial_schema.sql`.)
+
+## Running Locally (Offline Mode)
 
 ```bash
 npm install
 npm run dev
 ```
 
+Without `DATABASE_URL` set, the app automatically uses a local SQLite database at `data/egg-sales.db`. If you want to test against your cloud PostgreSQL locally, copy `.env.example` to `.env.local` and set `DATABASE_URL`.
+
 Open **http://localhost:3000** and sign in with:
 - **Admin**: `admin` / `admin123`
 - **Staff**: `staff` / `staff123`
 
-> Change the default passwords in **Settings → Change Password** before production use.
+> Change the default passwords in **Settings → Security & Demo Data** before production use.
 
 ## Automated End-to-End Business Workflow Test
 
 ```bash
 npm run test:workflow
 ```
-
-## Cloud Deployment (Supabase PostgreSQL)
-Run `supabase/migrations/001_initial_schema.sql` in your Supabase SQL Editor to deploy all 18 tables and Row Level Security (RLS) policies on PostgreSQL.

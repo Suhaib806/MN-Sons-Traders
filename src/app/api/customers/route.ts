@@ -4,6 +4,7 @@ import { requireAuth } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { createCustomer } from "@/lib/accounting";
 import { daysBetweenPKT, todayPKT } from "@/lib/pkt";
+import { roundMoney } from "@/lib/money";
 
 const createCustomerSchema = z.object({
   shop_name: z.string().min(2, "Shop name is required"),
@@ -23,13 +24,13 @@ export async function GET(req: Request) {
 
   const { searchParams } = new URL(req.url);
   const search = (searchParams.get("search") || "").trim();
-  const status = searchParams.get("status") || "active"; // active | inactive | all
+  const status = searchParams.get("status") || "active";
   const overdueOnly = searchParams.get("overdue") === "1";
   const page = Math.max(1, Number(searchParams.get("page") || 1));
   const limit = Math.min(200, Math.max(10, Number(searchParams.get("limit") || 25)));
   const offset = (page - 1) * limit;
 
-  const db = getDb();
+  const db = await getDb();
   const whereClauses: string[] = [];
   const params: (string | number)[] = [];
 
@@ -38,7 +39,7 @@ export async function GET(req: Request) {
 
   if (search) {
     whereClauses.push(
-      "(c.shop_name LIKE ? OR c.owner_name LIKE ? OR c.phone LIKE ? OR c.area LIKE ? OR c.city LIKE ?)"
+      "(LOWER(c.shop_name) LIKE LOWER(?) OR LOWER(c.owner_name) LIKE LOWER(?) OR LOWER(c.phone) LIKE LOWER(?) OR LOWER(c.area) LIKE LOWER(?) OR LOWER(c.city) LIKE LOWER(?))"
     );
     const q = `%${search}%`;
     params.push(q, q, q, q, q);
@@ -46,23 +47,22 @@ export async function GET(req: Request) {
 
   const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
 
-  const rows = db
-    .prepare(
-      `SELECT c.*,
-              ROUND(COALESCE((SELECT SUM(debit) - SUM(credit) FROM customer_ledger WHERE customer_id = c.id), 0), 2) AS balance,
-              ROUND(COALESCE((SELECT SUM(grand_total) FROM sales WHERE customer_id = c.id AND status = 'active'), 0), 2) AS total_sales,
-              ROUND(COALESCE((SELECT SUM(amount) FROM payments WHERE customer_id = c.id AND party_type = 'customer' AND status = 'active'), 0), 2) AS total_payments,
-              (SELECT MAX(payment_date) FROM payments WHERE customer_id = c.id AND party_type = 'customer' AND status = 'active') AS last_payment_date,
-              (SELECT MAX(sale_date) FROM sales WHERE customer_id = c.id AND status = 'active') AS last_sale_date
-       FROM customers c
-       ${whereSql}
-       ORDER BY c.shop_name ASC`
-    )
-    .all(...params) as Array<Record<string, unknown>>;
+  const rows = await db.query<Record<string, unknown>>(
+    `SELECT c.*,
+            COALESCE((SELECT SUM(debit) - SUM(credit) FROM customer_ledger WHERE customer_id = c.id), 0) AS balance,
+            COALESCE((SELECT SUM(grand_total) FROM sales WHERE customer_id = c.id AND status = 'active'), 0) AS total_sales,
+            COALESCE((SELECT SUM(amount) FROM payments WHERE customer_id = c.id AND party_type = 'customer' AND status = 'active'), 0) AS total_payments,
+            (SELECT MAX(payment_date) FROM payments WHERE customer_id = c.id AND party_type = 'customer' AND status = 'active') AS last_payment_date,
+            (SELECT MAX(sale_date) FROM sales WHERE customer_id = c.id AND status = 'active') AS last_sale_date
+     FROM customers c
+     ${whereSql}
+     ORDER BY c.shop_name ASC`,
+    params
+  );
 
   const today = todayPKT();
   const enriched = rows.map((r) => {
-    const bal = Number(r.balance || 0);
+    const bal = roundMoney(Number(r.balance || 0));
     const creditLimit = Number(r.credit_limit || 0);
     const lastPay = r.last_payment_date as string | null;
     const lastSale = r.last_sale_date as string | null;
@@ -71,6 +71,9 @@ export async function GET(req: Request) {
     const isOverdue = bal > 0 && ((creditLimit > 0 && bal > creditLimit) || daysSince >= 15);
     return {
       ...r,
+      balance: bal,
+      total_sales: roundMoney(Number(r.total_sales || 0)),
+      total_payments: roundMoney(Number(r.total_payments || 0)),
       days_outstanding: bal > 0 ? Math.max(0, daysSince) : 0,
       is_overdue: isOverdue,
     };
@@ -98,7 +101,7 @@ export async function POST(req: Request) {
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid shop details" }, { status: 400 });
     }
-    const id = createCustomer(parsed.data, { id: auth.user.id, username: auth.user.username });
+    const id = await createCustomer(parsed.data, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json({ id, ok: true }, { status: 201 });
   } catch (err) {
     return NextResponse.json(

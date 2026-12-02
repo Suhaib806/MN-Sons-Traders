@@ -1,14 +1,45 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { Pool, types, type PoolClient } from "pg";
 import { timestampPKT } from "./pkt";
+
+// Ensure PostgreSQL BIGINT (20) and NUMERIC (1700) parse as JS numbers instead of strings
+types.setTypeParser(20, (val: string) => parseInt(val, 10));
+types.setTypeParser(1700, (val: string) => parseFloat(val));
+
+export type SqlParam = string | number | boolean | null | undefined;
+
+export interface DbClient {
+  readonly dialect: "postgres" | "sqlite";
+  query<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T[]>;
+  get<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T | undefined>;
+  run(sql: string, params?: SqlParam[]): Promise<{ changes: number }>;
+  insert(sql: string, params?: SqlParam[]): Promise<number>;
+  exec(sql: string): Promise<void>;
+}
+
+interface TxStore {
+  client: DbClient;
+  depth: number;
+}
+
+const txStorage = new AsyncLocalStorage<TxStore>();
 
 declare global {
   // eslint-disable-next-line no-var
-  var __eggDbInstance: DatabaseSync | undefined;
+  var __eggPgPool: Pool | undefined;
   // eslint-disable-next-line no-var
-  var __eggDbPath: string | undefined;
+  var __eggPgUrl: string | undefined;
+  // eslint-disable-next-line no-var
+  var __eggSqliteDb: import("node:sqlite").DatabaseSync | undefined;
+  // eslint-disable-next-line no-var
+  var __eggSqlitePath: string | undefined;
+  // eslint-disable-next-line no-var
+  var __eggDbInitPromise: Promise<void> | undefined;
+  // eslint-disable-next-line no-var
+  var __eggDbInitKey: string | undefined;
 }
 
 export function hashPasswordSync(password: string): string {
@@ -27,6 +58,17 @@ export function verifyPasswordSync(password: string, storedHash: string): boolea
   return crypto.timingSafeEqual(derived, storedBuf);
 }
 
+export function getPostgresUrl(): string | null {
+  const url =
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    process.env.SUPABASE_DB_URL ||
+    "";
+  const trimmed = url.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function getDbPath(): string {
   if (process.env.EGG_DB_PATH) {
     return path.resolve(process.env.EGG_DB_PATH);
@@ -34,14 +76,102 @@ export function getDbPath(): string {
   return path.join(process.cwd(), "data", "egg-sales.db");
 }
 
-function initializeSchema(db: DatabaseSync): void {
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA journal_mode = DELETE;
-    PRAGMA busy_timeout = 5000;
+/** Converts SQLite-style `?` placeholders into PostgreSQL `$1, $2, ...` safely */
+function toPgSql(sql: string): string {
+  let idx = 0;
+  let inSingleQuote = false;
+  let out = "";
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i++;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === "?" && !inSingleQuote) {
+      idx++;
+      out += `$${idx}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function normalizeParams(params: SqlParam[] = []): Array<string | number | null> {
+  return params.map((p) => {
+    if (p === undefined || p === null) return null;
+    if (typeof p === "boolean") return p ? 1 : 0;
+    return p;
+  });
+}
+
+function createPgWrapper(runner: Pool | PoolClient): DbClient {
+  return {
+    dialect: "postgres",
+    async query<T = Record<string, unknown>>(sql: string, params: SqlParam[] = []): Promise<T[]> {
+      const res = await runner.query(toPgSql(sql), normalizeParams(params));
+      return res.rows as T[];
+    },
+    async get<T = Record<string, unknown>>(sql: string, params: SqlParam[] = []): Promise<T | undefined> {
+      const res = await runner.query(toPgSql(sql), normalizeParams(params));
+      return (res.rows[0] as T) ?? undefined;
+    },
+    async run(sql: string, params: SqlParam[] = []): Promise<{ changes: number }> {
+      const res = await runner.query(toPgSql(sql), normalizeParams(params));
+      return { changes: res.rowCount ?? 0 };
+    },
+    async insert(sql: string, params: SqlParam[] = []): Promise<number> {
+      const hasReturning = /\breturning\b/i.test(sql);
+      const finalSql = hasReturning ? sql : `${sql.trim().replace(/;$/, "")} RETURNING id`;
+      const res = await runner.query(toPgSql(finalSql), normalizeParams(params));
+      return Number(res.rows[0]?.id ?? 0);
+    },
+    async exec(sql: string): Promise<void> {
+      await runner.query(sql);
+    },
+  };
+}
+
+function createSqliteWrapper(db: import("node:sqlite").DatabaseSync): DbClient {
+  return {
+    dialect: "sqlite",
+    async query<T = Record<string, unknown>>(sql: string, params: SqlParam[] = []): Promise<T[]> {
+      return db.prepare(sql).all(...normalizeParams(params)) as T[];
+    },
+    async get<T = Record<string, unknown>>(sql: string, params: SqlParam[] = []): Promise<T | undefined> {
+      return db.prepare(sql).get(...normalizeParams(params)) as T | undefined;
+    },
+    async run(sql: string, params: SqlParam[] = []): Promise<{ changes: number }> {
+      const res = db.prepare(sql).run(...normalizeParams(params));
+      return { changes: Number(res.changes ?? 0) };
+    },
+    async insert(sql: string, params: SqlParam[] = []): Promise<number> {
+      const res = db.prepare(sql).run(...normalizeParams(params));
+      return Number(res.lastInsertRowid ?? 0);
+    },
+    async exec(sql: string): Promise<void> {
+      db.exec(sql);
+    },
+  };
+}
+
+function buildSchemaSql(dialect: "postgres" | "sqlite"): string {
+  const pk = dialect === "postgres" ? "SERIAL PRIMARY KEY" : "INTEGER PRIMARY KEY AUTOINCREMENT";
+  const num = dialect === "postgres" ? "DOUBLE PRECISION" : "REAL";
+  const pragma =
+    dialect === "sqlite"
+      ? `PRAGMA foreign_keys = ON;\nPRAGMA journal_mode = DELETE;\nPRAGMA busy_timeout = 5000;\n`
+      : "";
+
+  return `
+    ${pragma}
 
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       username TEXT NOT NULL UNIQUE,
       email TEXT NOT NULL UNIQUE,
       full_name TEXT NOT NULL,
@@ -87,17 +217,17 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS egg_categories (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       name TEXT NOT NULL UNIQUE,
       urdu_name TEXT DEFAULT '',
       description TEXT DEFAULT '',
       tray_eggs INTEGER NOT NULL DEFAULT 30,
       carton_trays INTEGER NOT NULL DEFAULT 12,
-      default_purchase_rate_tray REAL NOT NULL DEFAULT 0,
-      default_selling_rate_tray REAL NOT NULL DEFAULT 0,
+      default_purchase_rate_tray ${num} NOT NULL DEFAULT 0,
+      default_selling_rate_tray ${num} NOT NULL DEFAULT 0,
       low_stock_threshold_eggs INTEGER NOT NULL DEFAULT 360,
       current_stock_eggs INTEGER NOT NULL DEFAULT 0,
-      avg_cost_per_egg REAL NOT NULL DEFAULT 0,
+      avg_cost_per_egg ${num} NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
@@ -105,13 +235,13 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS products (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       category_id INTEGER NOT NULL REFERENCES egg_categories(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       unit_type TEXT NOT NULL CHECK (unit_type IN ('carton', 'tray', 'dozen', 'piece')),
       eggs_per_unit INTEGER NOT NULL,
-      purchase_rate REAL NOT NULL DEFAULT 0,
-      selling_rate REAL NOT NULL DEFAULT 0,
+      purchase_rate ${num} NOT NULL DEFAULT 0,
+      selling_rate ${num} NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -119,13 +249,13 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS suppliers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       name TEXT NOT NULL,
       business_name TEXT DEFAULT '',
       phone TEXT DEFAULT '',
       address TEXT DEFAULT '',
       city TEXT DEFAULT '',
-      opening_balance REAL NOT NULL DEFAULT 0,
+      opening_balance ${num} NOT NULL DEFAULT 0,
       notes TEXT DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
       is_demo INTEGER NOT NULL DEFAULT 0,
@@ -134,15 +264,15 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS customers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       shop_name TEXT NOT NULL,
       owner_name TEXT DEFAULT '',
       phone TEXT DEFAULT '',
       address TEXT DEFAULT '',
       area TEXT DEFAULT '',
       city TEXT DEFAULT '',
-      opening_balance REAL NOT NULL DEFAULT 0,
-      credit_limit REAL NOT NULL DEFAULT 0,
+      opening_balance ${num} NOT NULL DEFAULT 0,
+      credit_limit ${num} NOT NULL DEFAULT 0,
       notes TEXT DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1,
       is_demo INTEGER NOT NULL DEFAULT 0,
@@ -151,17 +281,17 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS purchases (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       invoice_number TEXT NOT NULL UNIQUE,
       purchase_date TEXT NOT NULL,
       supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
       total_eggs INTEGER NOT NULL DEFAULT 0,
-      subtotal REAL NOT NULL DEFAULT 0,
-      discount REAL NOT NULL DEFAULT 0,
-      additional_expenses REAL NOT NULL DEFAULT 0,
-      final_amount REAL NOT NULL DEFAULT 0,
-      amount_paid REAL NOT NULL DEFAULT 0,
-      remaining_balance REAL NOT NULL DEFAULT 0,
+      subtotal ${num} NOT NULL DEFAULT 0,
+      discount ${num} NOT NULL DEFAULT 0,
+      additional_expenses ${num} NOT NULL DEFAULT 0,
+      final_amount ${num} NOT NULL DEFAULT 0,
+      amount_paid ${num} NOT NULL DEFAULT 0,
+      remaining_balance ${num} NOT NULL DEFAULT 0,
       payment_method TEXT NOT NULL DEFAULT 'Cash',
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
       notes TEXT DEFAULT '',
@@ -172,7 +302,7 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS purchase_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       purchase_id INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
       category_id INTEGER NOT NULL REFERENCES egg_categories(id),
       cartons INTEGER NOT NULL DEFAULT 0,
@@ -181,25 +311,25 @@ function initializeSchema(db: DatabaseSync): void {
       pieces INTEGER NOT NULL DEFAULT 0,
       total_eggs INTEGER NOT NULL,
       rate_unit TEXT NOT NULL CHECK (rate_unit IN ('carton', 'tray', 'dozen', 'piece')),
-      purchase_rate REAL NOT NULL,
-      line_total REAL NOT NULL,
-      cost_per_egg REAL NOT NULL
+      purchase_rate ${num} NOT NULL,
+      line_total ${num} NOT NULL,
+      cost_per_egg ${num} NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sales (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       invoice_number TEXT NOT NULL UNIQUE,
       sale_date TEXT NOT NULL,
       sale_time TEXT NOT NULL,
       customer_id INTEGER NOT NULL REFERENCES customers(id),
       total_eggs INTEGER NOT NULL DEFAULT 0,
-      subtotal REAL NOT NULL DEFAULT 0,
-      discount REAL NOT NULL DEFAULT 0,
-      grand_total REAL NOT NULL DEFAULT 0,
-      previous_balance REAL NOT NULL DEFAULT 0,
-      total_payable REAL NOT NULL DEFAULT 0,
-      amount_received REAL NOT NULL DEFAULT 0,
-      remaining_balance REAL NOT NULL DEFAULT 0,
+      subtotal ${num} NOT NULL DEFAULT 0,
+      discount ${num} NOT NULL DEFAULT 0,
+      grand_total ${num} NOT NULL DEFAULT 0,
+      previous_balance ${num} NOT NULL DEFAULT 0,
+      total_payable ${num} NOT NULL DEFAULT 0,
+      amount_received ${num} NOT NULL DEFAULT 0,
+      remaining_balance ${num} NOT NULL DEFAULT 0,
       payment_method TEXT NOT NULL DEFAULT 'Cash',
       payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('paid', 'partial', 'unpaid')),
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
@@ -212,20 +342,20 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS sale_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
       category_id INTEGER NOT NULL REFERENCES egg_categories(id),
-      quantity REAL NOT NULL,
+      quantity ${num} NOT NULL,
       unit TEXT NOT NULL CHECK (unit IN ('carton', 'tray', 'dozen', 'piece')),
       eggs_per_unit INTEGER NOT NULL,
       total_eggs INTEGER NOT NULL,
-      rate_per_unit REAL NOT NULL,
-      line_total REAL NOT NULL,
-      unit_cost_per_egg REAL NOT NULL DEFAULT 0
+      rate_per_unit ${num} NOT NULL,
+      line_total ${num} NOT NULL,
+      unit_cost_per_egg ${num} NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       receipt_number TEXT NOT NULL UNIQUE,
       party_type TEXT NOT NULL CHECK (party_type IN ('customer', 'supplier')),
       customer_id INTEGER REFERENCES customers(id),
@@ -233,7 +363,7 @@ function initializeSchema(db: DatabaseSync): void {
       sale_id INTEGER REFERENCES sales(id),
       purchase_id INTEGER REFERENCES purchases(id),
       payment_date TEXT NOT NULL,
-      amount REAL NOT NULL,
+      amount ${num} NOT NULL,
       payment_method TEXT NOT NULL DEFAULT 'Cash',
       reference_number TEXT DEFAULT '',
       notes TEXT DEFAULT '',
@@ -244,45 +374,45 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS customer_ledger (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       customer_id INTEGER NOT NULL REFERENCES customers(id),
       entry_date TEXT NOT NULL,
       transaction_type TEXT NOT NULL,
       reference_id INTEGER,
       reference_number TEXT DEFAULT '',
       description TEXT NOT NULL,
-      debit REAL NOT NULL DEFAULT 0,
-      credit REAL NOT NULL DEFAULT 0,
-      running_balance REAL NOT NULL DEFAULT 0,
+      debit ${num} NOT NULL DEFAULT 0,
+      credit ${num} NOT NULL DEFAULT 0,
+      running_balance ${num} NOT NULL DEFAULT 0,
       is_demo INTEGER NOT NULL DEFAULT 0,
       created_by INTEGER REFERENCES users(id),
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS supplier_ledger (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
       entry_date TEXT NOT NULL,
       transaction_type TEXT NOT NULL,
       reference_id INTEGER,
       reference_number TEXT DEFAULT '',
       description TEXT NOT NULL,
-      debit REAL NOT NULL DEFAULT 0,
-      credit REAL NOT NULL DEFAULT 0,
-      running_balance REAL NOT NULL DEFAULT 0,
+      debit ${num} NOT NULL DEFAULT 0,
+      credit ${num} NOT NULL DEFAULT 0,
+      running_balance ${num} NOT NULL DEFAULT 0,
       is_demo INTEGER NOT NULL DEFAULT 0,
       created_by INTEGER REFERENCES users(id),
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS stock_movements (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       category_id INTEGER NOT NULL REFERENCES egg_categories(id),
       movement_date TEXT NOT NULL,
       movement_type TEXT NOT NULL,
       quantity_eggs INTEGER NOT NULL,
       balance_after_eggs INTEGER NOT NULL,
-      unit_cost_per_egg REAL NOT NULL DEFAULT 0,
+      unit_cost_per_egg ${num} NOT NULL DEFAULT 0,
       reference_type TEXT DEFAULT '',
       reference_id INTEGER,
       reference_number TEXT DEFAULT '',
@@ -293,7 +423,7 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS stock_adjustments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       category_id INTEGER NOT NULL REFERENCES egg_categories(id),
       adjustment_date TEXT NOT NULL,
       adjustment_type TEXT NOT NULL CHECK (adjustment_type IN ('opening', 'add', 'subtract', 'damage')),
@@ -302,8 +432,8 @@ function initializeSchema(db: DatabaseSync): void {
       dozens INTEGER NOT NULL DEFAULT 0,
       pieces INTEGER NOT NULL DEFAULT 0,
       quantity_eggs INTEGER NOT NULL,
-      unit_cost_per_egg REAL NOT NULL DEFAULT 0,
-      total_cost REAL NOT NULL DEFAULT 0,
+      unit_cost_per_egg ${num} NOT NULL DEFAULT 0,
+      total_cost ${num} NOT NULL DEFAULT 0,
       reason TEXT NOT NULL,
       notes TEXT DEFAULT '',
       is_demo INTEGER NOT NULL DEFAULT 0,
@@ -312,7 +442,7 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS returns (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       return_number TEXT NOT NULL UNIQUE,
       return_type TEXT NOT NULL CHECK (return_type IN ('customer_return', 'supplier_return', 'damaged', 'expired')),
       return_date TEXT NOT NULL,
@@ -321,13 +451,13 @@ function initializeSchema(db: DatabaseSync): void {
       original_sale_id INTEGER REFERENCES sales(id),
       original_purchase_id INTEGER REFERENCES purchases(id),
       category_id INTEGER NOT NULL REFERENCES egg_categories(id),
-      quantity REAL NOT NULL,
+      quantity ${num} NOT NULL,
       unit TEXT NOT NULL CHECK (unit IN ('carton', 'tray', 'dozen', 'piece')),
       total_eggs INTEGER NOT NULL,
       is_saleable INTEGER NOT NULL DEFAULT 0,
-      refund_amount REAL NOT NULL DEFAULT 0,
-      unit_cost_per_egg REAL NOT NULL DEFAULT 0,
-      total_cost REAL NOT NULL DEFAULT 0,
+      refund_amount ${num} NOT NULL DEFAULT 0,
+      unit_cost_per_egg ${num} NOT NULL DEFAULT 0,
+      total_cost ${num} NOT NULL DEFAULT 0,
       reason TEXT NOT NULL,
       notes TEXT DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
@@ -337,11 +467,11 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS expenses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       expense_date TEXT NOT NULL,
       category TEXT NOT NULL,
       description TEXT NOT NULL,
-      amount REAL NOT NULL,
+      amount ${num} NOT NULL,
       payment_method TEXT NOT NULL DEFAULT 'Cash',
       notes TEXT DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
@@ -351,7 +481,7 @@ function initializeSchema(db: DatabaseSync): void {
     );
 
     CREATE TABLE IF NOT EXISTS audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${pk},
       user_id INTEGER REFERENCES users(id),
       username TEXT NOT NULL DEFAULT 'system',
       action TEXT NOT NULL,
@@ -371,46 +501,50 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date, party_type);
     CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
     CREATE INDEX IF NOT EXISTS idx_returns_date ON returns(return_date, return_type);
-  `);
+  `;
+}
 
+async function seedSystemDefaults(db: DbClient): Promise<void> {
   const now = timestampPKT();
 
-  // Seed singleton business settings
-  const settingsRow = db.prepare("SELECT id FROM business_settings WHERE id = 1").get();
+  const settingsRow = await db.get("SELECT id FROM business_settings WHERE id = 1");
   if (!settingsRow) {
-    db.prepare(`
-      INSERT INTO business_settings (id, updated_at) VALUES (1, ?)
-    `).run(now);
+    await db.run(
+      "INSERT INTO business_settings (id, updated_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING",
+      [now]
+    );
   }
 
-  // Seed default admin & staff accounts if no users exist
-  const userCount = (db.prepare("SELECT COUNT(*) as c FROM users").get() as { c: number }).c;
-  if (userCount === 0) {
+  const userCountRow = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM users");
+  if (!userCountRow || Number(userCountRow.c) === 0) {
     const adminHash = hashPasswordSync("admin123");
     const staffHash = hashPasswordSync("staff123");
     const allModules = JSON.stringify([
       "dashboard", "sales", "customers", "customer_payments", "customer_ledgers",
       "purchases", "suppliers", "supplier_payments", "inventory", "stock_adjustments",
-      "returns", "expenses", "reports", "settings"
+      "returns", "expenses", "reports", "settings",
     ]);
     const staffModules = JSON.stringify([
       "dashboard", "sales", "customers", "customer_payments", "customer_ledgers",
-      "inventory", "returns", "expenses"
+      "inventory", "returns", "expenses",
     ]);
-    db.prepare(`
-      INSERT INTO users (username, email, full_name, password_hash, role, permissions, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'admin', ?, 1, ?, ?)
-    `).run("admin", "admin@eggdist.pk", "Business Owner (Admin)", adminHash, allModules, now, now);
 
-    db.prepare(`
-      INSERT INTO users (username, email, full_name, password_hash, role, permissions, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'staff', ?, 1, ?, ?)
-    `).run("staff", "staff@eggdist.pk", "Sales Counter Staff", staffHash, staffModules, now, now);
+    await db.run(
+      `INSERT INTO users (username, email, full_name, password_hash, role, permissions, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'admin', ?, 1, ?, ?)
+       ON CONFLICT (username) DO NOTHING`,
+      ["admin", "admin@eggdist.pk", "Business Owner (Admin)", adminHash, allModules, now, now]
+    );
+    await db.run(
+      `INSERT INTO users (username, email, full_name, password_hash, role, permissions, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'staff', ?, 1, ?, ?)
+       ON CONFLICT (username) DO NOTHING`,
+      ["staff", "staff@eggdist.pk", "Sales Counter Staff", staffHash, staffModules, now, now]
+    );
   }
 
-  // Seed default configurable egg categories (with 0 stock — real business starts clean)
-  const catCount = (db.prepare("SELECT COUNT(*) as c FROM egg_categories").get() as { c: number }).c;
-  if (catCount === 0) {
+  const catCountRow = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM egg_categories");
+  if (!catCountRow || Number(catCountRow.c) === 0) {
     const defaultCats = [
       { name: "Small Eggs", urdu: "چھوٹے انڈے", desc: "Standard small grade farm eggs", buyTray: 600, sellTray: 650, order: 1 },
       { name: "Medium Eggs", urdu: "درمیانے انڈے", desc: "Medium grade farm eggs", buyTray: 650, sellTray: 700, order: 2 },
@@ -418,22 +552,19 @@ function initializeSchema(db: DatabaseSync): void {
       { name: "Jumbo Eggs", urdu: "جمبو انڈے", desc: "Extra large / jumbo grade eggs", buyTray: 760, sellTray: 820, order: 4 },
       { name: "Desi Eggs", urdu: "دیسی انڈے", desc: "Organic / Desi village eggs", buyTray: 1050, sellTray: 1200, order: 5 },
     ];
-    const insertCat = db.prepare(`
-      INSERT INTO egg_categories (
-        name, urdu_name, description, tray_eggs, carton_trays,
-        default_purchase_rate_tray, default_selling_rate_tray,
-        low_stock_threshold_eggs, current_stock_eggs, avg_cost_per_egg,
-        is_active, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, 30, 12, ?, ?, 360, 0, ?, 1, ?, ?, ?)
-    `);
-    const insertProd = db.prepare(`
-      INSERT INTO products (category_id, name, unit_type, eggs_per_unit, purchase_rate, selling_rate, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `);
     for (const c of defaultCats) {
       const avgEggCost = Math.round((c.buyTray / 30) * 10000) / 10000;
-      const res = insertCat.run(c.name, c.urdu, c.desc, c.buyTray, c.sellTray, avgEggCost, c.order, now, now);
-      const catId = Number(res.lastInsertRowid);
+      const existing = await db.get<{ id: number }>("SELECT id FROM egg_categories WHERE name = ?", [c.name]);
+      if (existing) continue;
+      const catId = await db.insert(
+        `INSERT INTO egg_categories (
+          name, urdu_name, description, tray_eggs, carton_trays,
+          default_purchase_rate_tray, default_selling_rate_tray,
+          low_stock_threshold_eggs, current_stock_eggs, avg_cost_per_egg,
+          is_active, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, 30, 12, ?, ?, 360, 0, ?, 1, ?, ?, ?)`,
+        [c.name, c.urdu, c.desc, c.buyTray, c.sellTray, avgEggCost, c.order, now, now]
+      );
       const units: Array<{ u: "carton" | "tray" | "dozen" | "piece"; eggs: number; label: string }> = [
         { u: "carton", eggs: 360, label: "Carton" },
         { u: "tray", eggs: 30, label: "Tray" },
@@ -443,81 +574,169 @@ function initializeSchema(db: DatabaseSync): void {
       for (const unit of units) {
         const buyRate = Math.round((c.buyTray / 30) * unit.eggs * 100) / 100;
         const sellRate = Math.round((c.sellTray / 30) * unit.eggs * 100) / 100;
-        insertProd.run(catId, `${c.name} (${unit.label})`, unit.u, unit.eggs, buyRate, sellRate, now, now);
+        await db.run(
+          `INSERT INTO products (category_id, name, unit_type, eggs_per_unit, purchase_rate, selling_rate, is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT (category_id, unit_type) DO NOTHING`,
+          [catId, `${c.name} (${unit.label})`, unit.u, unit.eggs, buyRate, sellRate, now, now]
+        );
       }
     }
   }
 }
 
-export function getDb(): DatabaseSync {
+async function getRootDb(): Promise<DbClient> {
+  const pgUrl = getPostgresUrl();
+
+  if (pgUrl) {
+    if (!globalThis.__eggPgPool || globalThis.__eggPgUrl !== pgUrl) {
+      const isLocal = /localhost|127\.0\.0\.1/i.test(pgUrl);
+      globalThis.__eggPgPool = new Pool({
+        connectionString: pgUrl,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+        max: 5,
+        idleTimeoutMillis: 10000,
+        connectionTimeoutMillis: 15000,
+      });
+      globalThis.__eggPgUrl = pgUrl;
+      globalThis.__eggDbInitPromise = undefined;
+    }
+
+    const wrapper = createPgWrapper(globalThis.__eggPgPool);
+    if (!globalThis.__eggDbInitPromise || globalThis.__eggDbInitKey !== pgUrl) {
+      globalThis.__eggDbInitKey = pgUrl;
+      globalThis.__eggDbInitPromise = (async () => {
+        await wrapper.exec(buildSchemaSql("postgres"));
+        await seedSystemDefaults(wrapper);
+      })().catch((err) => {
+        globalThis.__eggDbInitPromise = undefined;
+        throw err;
+      });
+    }
+    await globalThis.__eggDbInitPromise;
+    return wrapper;
+  }
+
+  // On Vercel without DATABASE_URL, fail with a clear actionable setup message instead of EROFS
+  if (process.env.VERCEL === "1") {
+    throw new Error(
+      "Database not configured on Vercel. Please add DATABASE_URL (your Supabase or Neon PostgreSQL connection string) in Vercel Project Settings → Environment Variables and redeploy."
+    );
+  }
+
+  // Local offline SQLite fallback
   const dbPath = getDbPath();
-  if (globalThis.__eggDbInstance && globalThis.__eggDbPath === dbPath) {
-    return globalThis.__eggDbInstance;
+  if (!globalThis.__eggSqliteDb || globalThis.__eggSqlitePath !== dbPath) {
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const { DatabaseSync } = await import("node:sqlite");
+    globalThis.__eggSqliteDb = new DatabaseSync(dbPath);
+    globalThis.__eggSqlitePath = dbPath;
+    globalThis.__eggDbInitPromise = undefined;
   }
 
-  const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  const wrapper = createSqliteWrapper(globalThis.__eggSqliteDb);
+  if (!globalThis.__eggDbInitPromise || globalThis.__eggDbInitKey !== dbPath) {
+    globalThis.__eggDbInitKey = dbPath;
+    globalThis.__eggDbInitPromise = (async () => {
+      await wrapper.exec(buildSchemaSql("sqlite"));
+      await seedSystemDefaults(wrapper);
+    })().catch((err) => {
+      globalThis.__eggDbInitPromise = undefined;
+      throw err;
+    });
   }
-
-  const db = new DatabaseSync(dbPath);
-  initializeSchema(db);
-  globalThis.__eggDbInstance = db;
-  globalThis.__eggDbPath = dbPath;
-  return db;
+  await globalThis.__eggDbInitPromise;
+  return wrapper;
 }
 
-export function closeDb(): void {
-  if (globalThis.__eggDbInstance) {
+/** Returns the active transactional DbClient if inside withTransaction, otherwise the pooled/root DbClient */
+export async function getDb(): Promise<DbClient> {
+  const store = txStorage.getStore();
+  if (store) return store.client;
+  return getRootDb();
+}
+
+export async function closeDb(): Promise<void> {
+  if (globalThis.__eggPgPool) {
+    await globalThis.__eggPgPool.end().catch(() => {});
+    globalThis.__eggPgPool = undefined;
+    globalThis.__eggPgUrl = undefined;
+  }
+  if (globalThis.__eggSqliteDb) {
     try {
-      globalThis.__eggDbInstance.close();
+      globalThis.__eggSqliteDb.close();
     } catch {
       // ignore
     }
-    globalThis.__eggDbInstance = undefined;
-    globalThis.__eggDbPath = undefined;
+    globalThis.__eggSqliteDb = undefined;
+    globalThis.__eggSqlitePath = undefined;
   }
+  globalThis.__eggDbInitPromise = undefined;
+  globalThis.__eggDbInitKey = undefined;
 }
 
-let txDepth = 0;
-
-export function withTransaction<T>(fn: (db: DatabaseSync) => T): T {
-  const db = getDb();
-  if (txDepth === 0) {
-    db.exec("BEGIN IMMEDIATE");
-    txDepth++;
-    try {
-      const result = fn(db);
-      db.exec("COMMIT");
-      txDepth--;
-      return result;
-    } catch (err) {
-      txDepth--;
+/**
+ * Runs an atomic ACID database transaction on both PostgreSQL (PoolClient) and SQLite.
+ * Automatically handles nested transactions via SAVEPOINT using AsyncLocalStorage.
+ */
+export async function withTransaction<T>(fn: (db: DbClient) => Promise<T>): Promise<T> {
+  const existing = txStorage.getStore();
+  if (existing) {
+    const sp = `sp_${existing.depth}`;
+    await existing.client.exec(`SAVEPOINT ${sp}`);
+    return txStorage.run({ client: existing.client, depth: existing.depth + 1 }, async () => {
       try {
-        db.exec("ROLLBACK");
-      } catch {
-        // ignore rollback error
+        const result = await fn(existing.client);
+        await existing.client.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          await existing.client.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          await existing.client.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // ignore
+        }
+        throw err;
       }
-      throw err;
-    }
-  } else {
-    const sp = `sp_${txDepth}`;
-    db.exec(`SAVEPOINT ${sp}`);
-    txDepth++;
+    });
+  }
+
+  const root = await getRootDb();
+  if (root.dialect === "postgres" && globalThis.__eggPgPool) {
+    const pgClient = await globalThis.__eggPgPool.connect();
+    const txDb = createPgWrapper(pgClient);
+    await pgClient.query("BEGIN");
     try {
-      const result = fn(db);
-      db.exec(`RELEASE SAVEPOINT ${sp}`);
-      txDepth--;
+      const result = await txStorage.run({ client: txDb, depth: 1 }, () => fn(txDb));
+      await pgClient.query("COMMIT");
       return result;
     } catch (err) {
-      txDepth--;
       try {
-        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        await pgClient.query("ROLLBACK");
       } catch {
         // ignore
       }
       throw err;
+    } finally {
+      pgClient.release();
     }
+  }
+
+  // SQLite transaction
+  await root.exec("BEGIN IMMEDIATE");
+  try {
+    const result = await txStorage.run({ client: root, depth: 1 }, () => fn(root));
+    await root.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await root.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
   }
 }

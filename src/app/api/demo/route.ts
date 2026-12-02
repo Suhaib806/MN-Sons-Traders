@@ -5,7 +5,7 @@ import { clearDemoData, hasDemoData, seedDemoData } from "@/lib/accounting";
 export async function GET() {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
-  return NextResponse.json({ hasDemoData: hasDemoData() });
+  return NextResponse.json({ hasDemoData: await hasDemoData() });
 }
 
 export async function POST(req: Request) {
@@ -19,11 +19,11 @@ export async function POST(req: Request) {
   const actor = { id: auth.user.id, username: auth.user.username };
 
   if (body.action === "seed") {
-    const res = seedDemoData(actor);
+    const res = await seedDemoData(actor);
     return NextResponse.json(res);
   }
   if (body.action === "clear") {
-    const res = clearDemoData(actor);
+    const res = await clearDemoData(actor);
     return NextResponse.json(res);
   }
 

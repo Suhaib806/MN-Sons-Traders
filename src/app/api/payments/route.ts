@@ -30,15 +30,19 @@ export async function GET(req: Request) {
   const limit = Math.min(100, Math.max(10, Number(searchParams.get("limit") || 25)));
   const offset = (page - 1) * limit;
 
-  const db = getDb();
+  const db = await getDb();
   const where: string[] = ["p.party_type = ?"];
   const params: (string | number)[] = [partyType];
 
   if (search) {
     if (partyType === "customer") {
-      where.push("(p.receipt_number LIKE ? OR c.shop_name LIKE ? OR p.reference_number LIKE ?)");
+      where.push(
+        "(LOWER(p.receipt_number) LIKE LOWER(?) OR LOWER(c.shop_name) LIKE LOWER(?) OR LOWER(p.reference_number) LIKE LOWER(?))"
+      );
     } else {
-      where.push("(p.receipt_number LIKE ? OR s.name LIKE ? OR p.reference_number LIKE ?)");
+      where.push(
+        "(LOWER(p.receipt_number) LIKE LOWER(?) OR LOWER(s.name) LIKE LOWER(?) OR LOWER(p.reference_number) LIKE LOWER(?))"
+      );
     }
     const q = `%${search}%`;
     params.push(q, q, q);
@@ -54,51 +58,50 @@ export async function GET(req: Request) {
 
   const whereSql = `WHERE ${where.join(" AND ")}`;
 
-  const totalRow = db
-    .prepare(
-      `SELECT COUNT(*) AS c,
-              COALESCE(SUM(CASE WHEN p.status = 'active' THEN p.amount ELSE 0 END), 0) AS total_amount
-       FROM payments p
-       LEFT JOIN customers c ON c.id = p.customer_id
-       LEFT JOIN suppliers s ON s.id = p.supplier_id
-       ${whereSql}`
-    )
-    .get(...params) as { c: number; total_amount: number };
+  const totalRow = (await db.get<{ c: number; total_amount: number }>(
+    `SELECT COUNT(*) AS c,
+            COALESCE(SUM(CASE WHEN p.status = 'active' THEN p.amount ELSE 0 END), 0) AS total_amount
+     FROM payments p
+     LEFT JOIN customers c ON c.id = p.customer_id
+     LEFT JOIN suppliers s ON s.id = p.supplier_id
+     ${whereSql}`,
+    params
+  )) || { c: 0, total_amount: 0 };
 
   const today = todayPKT();
-  const todayAgg = db
-    .prepare(
-      `SELECT COALESCE(SUM(amount), 0) AS total,
-              COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END), 0) AS cash_total
-       FROM payments
-       WHERE party_type = ? AND status = 'active' AND payment_date = ?`
-    )
-    .get(partyType, today) as { total: number; cash_total: number };
+  const todayAgg = (await db.get<{ total: number; cash_total: number }>(
+    `SELECT COALESCE(SUM(amount), 0) AS total,
+            COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END), 0) AS cash_total
+     FROM payments
+     WHERE party_type = ? AND status = 'active' AND payment_date = ?`,
+    [partyType, today]
+  )) || { total: 0, cash_total: 0 };
 
-  const payments = db
-    .prepare(
-      `SELECT p.*,
-              c.shop_name AS customer_name, c.phone AS customer_phone,
-              s.name AS supplier_name, s.business_name AS supplier_business, s.phone AS supplier_phone
-       FROM payments p
-       LEFT JOIN customers c ON c.id = p.customer_id
-       LEFT JOIN suppliers s ON s.id = p.supplier_id
-       ${whereSql}
-       ORDER BY p.payment_date DESC, p.id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, limit, offset);
+  const payments = await db.query(
+    `SELECT p.*,
+            c.shop_name AS customer_name, c.phone AS customer_phone,
+            s.name AS supplier_name, s.business_name AS supplier_business, s.phone AS supplier_phone
+     FROM payments p
+     LEFT JOIN customers c ON c.id = p.customer_id
+     LEFT JOIN suppliers s ON s.id = p.supplier_id
+     ${whereSql}
+     ORDER BY p.payment_date DESC, p.id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  const totalCount = Number(totalRow.c || 0);
 
   return NextResponse.json({
     payments,
     summary: {
-      filteredTotal: totalRow.total_amount,
-      todayTotal: todayAgg.total,
-      todayCash: todayAgg.cash_total,
+      filteredTotal: Number(totalRow.total_amount || 0),
+      todayTotal: Number(todayAgg.total || 0),
+      todayCash: Number(todayAgg.cash_total || 0),
     },
-    total: totalRow.c,
+    total: totalCount,
     page,
-    totalPages: Math.max(1, Math.ceil(totalRow.c / limit)),
+    totalPages: Math.max(1, Math.ceil(totalCount / limit)),
   });
 }
 
@@ -113,7 +116,7 @@ export async function POST(req: Request) {
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid payment data" }, { status: 400 });
     }
-    const result = recordPayment(parsed.data, { id: auth.user.id, username: auth.user.username });
+    const result = await recordPayment(parsed.data, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
     return NextResponse.json(

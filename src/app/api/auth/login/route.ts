@@ -15,13 +15,13 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid input" }, { status: 400 });
     }
 
-    const user = authenticateCredentials(parsed.data.username, parsed.data.password);
+    const user = await authenticateCredentials(parsed.data.username, parsed.data.password);
     if (!user) {
       return NextResponse.json({ error: "Invalid username or password." }, { status: 401 });
     }
 
-    const { token, expiresAt } = createSession(user.id);
-    writeAuditLog({
+    const { token, expiresAt } = await createSession(user.id);
+    await writeAuditLog({
       userId: user.id,
       username: user.username,
       action: "LOGIN",

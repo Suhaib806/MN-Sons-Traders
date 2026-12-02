@@ -17,12 +17,10 @@ export async function GET() {
   const auth = await requireAuth("settings");
   if (auth.error) return auth.error;
 
-  const db = getDb();
-  const users = db
-    .prepare(
-      "SELECT id, username, email, full_name, role, permissions, is_active, created_at FROM users ORDER BY id ASC"
-    )
-    .all();
+  const db = await getDb();
+  const users = await db.query(
+    "SELECT id, username, email, full_name, role, permissions, is_active, created_at FROM users ORDER BY id ASC"
+  );
   return NextResponse.json({ users });
 }
 
@@ -40,18 +38,16 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid input" }, { status: 400 });
     }
     const d = parsed.data;
-    const db = getDb();
+    const db = await getDb();
     const now = timestampPKT();
     const hash = hashPasswordSync(d.password);
-    const res = db
-      .prepare(
-        `INSERT INTO users (username, email, full_name, password_hash, role, permissions, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
-      )
-      .run(d.username.trim(), d.email.trim(), d.full_name.trim(), hash, d.role, JSON.stringify(d.permissions), now, now);
+    const newId = await db.insert(
+      `INSERT INTO users (username, email, full_name, password_hash, role, permissions, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      [d.username.trim(), d.email.trim(), d.full_name.trim(), hash, d.role, JSON.stringify(d.permissions), now, now]
+    );
 
-    const newId = Number(res.lastInsertRowid);
-    writeAuditLog({
+    await writeAuditLog({
       userId: auth.user.id,
       username: auth.user.username,
       action: "CREATE_USER",
@@ -63,7 +59,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ id: newId, ok: true }, { status: 201 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Failed to create user";
-    return NextResponse.json({ error: msg.includes("UNIQUE") ? "Username or email already exists." : msg }, { status: 400 });
+    return NextResponse.json(
+      { error: /unique|duplicate/i.test(msg) ? "Username or email already exists." : msg },
+      { status: 400 }
+    );
   }
 }
 
@@ -81,23 +80,27 @@ export async function PATCH(req: Request) {
     return NextResponse.json({ error: "You cannot deactivate your own admin account." }, { status: 400 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = timestampPKT();
   if (typeof body.is_active === "boolean") {
-    db.prepare("UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?").run(body.is_active ? 1 : 0, now, id);
+    await db.run("UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?", [
+      body.is_active ? 1 : 0,
+      now,
+      id,
+    ]);
   }
   if (Array.isArray(body.permissions)) {
-    db.prepare("UPDATE users SET permissions = ?, updated_at = ? WHERE id = ?").run(
+    await db.run("UPDATE users SET permissions = ?, updated_at = ? WHERE id = ?", [
       JSON.stringify(body.permissions),
       now,
-      id
-    );
+      id,
+    ]);
   }
   if (body.role === "admin" || body.role === "staff") {
-    db.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?").run(body.role, now, id);
+    await db.run("UPDATE users SET role = ?, updated_at = ? WHERE id = ?", [body.role, now, id]);
   }
 
-  writeAuditLog({
+  await writeAuditLog({
     userId: auth.user.id,
     username: auth.user.username,
     action: "UPDATE_USER",

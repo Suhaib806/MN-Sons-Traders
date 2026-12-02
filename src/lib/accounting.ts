@@ -1,5 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
-import { getDb, withTransaction } from "./db";
+import { getDb, withTransaction, type DbClient } from "./db";
 import { writeAuditLog } from "./auth";
 import { addMoney, subMoney, mulMoney, roundMoney, roundRate } from "./money";
 import { todayPKT, timePKT, timestampPKT } from "./pkt";
@@ -36,178 +35,177 @@ export interface BusinessSettingsRow {
   updated_at: string;
 }
 
-export function getSettings(db: DatabaseSync = getDb()): BusinessSettingsRow {
-  return db.prepare("SELECT * FROM business_settings WHERE id = 1").get() as unknown as BusinessSettingsRow;
+export async function getSettings(db?: DbClient): Promise<BusinessSettingsRow> {
+  const conn = db ?? (await getDb());
+  return (await conn.get<BusinessSettingsRow>("SELECT * FROM business_settings WHERE id = 1"))!;
 }
 
-export function getCategoryUnitConfig(
+export async function getCategoryUnitConfig(
   categoryId: number,
-  db: DatabaseSync = getDb()
-): UnitConfig & {
-  id: number;
-  name: string;
-  current_stock_eggs: number;
-  avg_cost_per_egg: number;
-  default_selling_rate_tray: number;
-  default_purchase_rate_tray: number;
-  low_stock_threshold_eggs: number;
-} {
-  const row = db
-    .prepare(
-      `SELECT id, name, tray_eggs, carton_trays, current_stock_eggs, avg_cost_per_egg,
-              default_selling_rate_tray, default_purchase_rate_tray, low_stock_threshold_eggs
-       FROM egg_categories WHERE id = ?`
-    )
-    .get(categoryId) as
-    | {
-        id: number;
-        name: string;
-        tray_eggs: number;
-        carton_trays: number;
-        current_stock_eggs: number;
-        avg_cost_per_egg: number;
-        default_selling_rate_tray: number;
-        default_purchase_rate_tray: number;
-        low_stock_threshold_eggs: number;
-      }
-    | undefined;
+  db?: DbClient
+): Promise<
+  UnitConfig & {
+    id: number;
+    name: string;
+    current_stock_eggs: number;
+    avg_cost_per_egg: number;
+    default_selling_rate_tray: number;
+    default_purchase_rate_tray: number;
+    low_stock_threshold_eggs: number;
+  }
+> {
+  const conn = db ?? (await getDb());
+  const row = await conn.get<{
+    id: number;
+    name: string;
+    tray_eggs: number;
+    carton_trays: number;
+    current_stock_eggs: number;
+    avg_cost_per_egg: number;
+    default_selling_rate_tray: number;
+    default_purchase_rate_tray: number;
+    low_stock_threshold_eggs: number;
+  }>(
+    `SELECT id, name, tray_eggs, carton_trays, current_stock_eggs, avg_cost_per_egg,
+            default_selling_rate_tray, default_purchase_rate_tray, low_stock_threshold_eggs
+     FROM egg_categories WHERE id = ?`,
+    [categoryId]
+  );
   if (!row) {
     throw new Error(`Egg category #${categoryId} not found.`);
   }
   return {
-    id: row.id,
+    id: Number(row.id),
     name: row.name,
-    trayEggs: row.tray_eggs,
-    cartonTrays: row.carton_trays,
-    current_stock_eggs: row.current_stock_eggs,
-    avg_cost_per_egg: row.avg_cost_per_egg,
-    default_selling_rate_tray: row.default_selling_rate_tray,
-    default_purchase_rate_tray: row.default_purchase_rate_tray,
-    low_stock_threshold_eggs: row.low_stock_threshold_eggs,
+    trayEggs: Number(row.tray_eggs),
+    cartonTrays: Number(row.carton_trays),
+    current_stock_eggs: Number(row.current_stock_eggs),
+    avg_cost_per_egg: Number(row.avg_cost_per_egg),
+    default_selling_rate_tray: Number(row.default_selling_rate_tray),
+    default_purchase_rate_tray: Number(row.default_purchase_rate_tray),
+    low_stock_threshold_eggs: Number(row.low_stock_threshold_eggs),
   };
 }
 
 /** Generate unique sequential document number inside a transaction */
-export function generateNextNumber(
-  db: DatabaseSync,
+export async function generateNextNumber(
+  db: DbClient,
   type: "invoice" | "purchase" | "payment" | "return"
-): string {
-  const settings = getSettings(db);
+): Promise<string> {
+  const settings = await getSettings(db);
   if (type === "invoice") {
-    let num = settings.next_invoice_number;
+    let num = Number(settings.next_invoice_number);
     let candidate = `${settings.invoice_prefix}-${num}`;
-    while (db.prepare("SELECT 1 FROM sales WHERE invoice_number = ?").get(candidate)) {
+    while (await db.get("SELECT 1 AS ok FROM sales WHERE invoice_number = ?", [candidate])) {
       num++;
       candidate = `${settings.invoice_prefix}-${num}`;
     }
-    db.prepare("UPDATE business_settings SET next_invoice_number = ?, updated_at = ? WHERE id = 1").run(
+    await db.run("UPDATE business_settings SET next_invoice_number = ?, updated_at = ? WHERE id = 1", [
       num + 1,
-      timestampPKT()
-    );
+      timestampPKT(),
+    ]);
     return candidate;
   }
   if (type === "purchase") {
-    let num = settings.next_purchase_number;
+    let num = Number(settings.next_purchase_number);
     let candidate = `${settings.purchase_prefix}-${num}`;
-    while (db.prepare("SELECT 1 FROM purchases WHERE invoice_number = ?").get(candidate)) {
+    while (await db.get("SELECT 1 AS ok FROM purchases WHERE invoice_number = ?", [candidate])) {
       num++;
       candidate = `${settings.purchase_prefix}-${num}`;
     }
-    db.prepare("UPDATE business_settings SET next_purchase_number = ?, updated_at = ? WHERE id = 1").run(
+    await db.run("UPDATE business_settings SET next_purchase_number = ?, updated_at = ? WHERE id = 1", [
       num + 1,
-      timestampPKT()
-    );
+      timestampPKT(),
+    ]);
     return candidate;
   }
   if (type === "payment") {
-    let num = settings.next_payment_number;
+    let num = Number(settings.next_payment_number);
     let candidate = `PAY-${num}`;
-    while (db.prepare("SELECT 1 FROM payments WHERE receipt_number = ?").get(candidate)) {
+    while (await db.get("SELECT 1 AS ok FROM payments WHERE receipt_number = ?", [candidate])) {
       num++;
       candidate = `PAY-${num}`;
     }
-    db.prepare("UPDATE business_settings SET next_payment_number = ?, updated_at = ? WHERE id = 1").run(
+    await db.run("UPDATE business_settings SET next_payment_number = ?, updated_at = ? WHERE id = 1", [
       num + 1,
-      timestampPKT()
-    );
+      timestampPKT(),
+    ]);
     return candidate;
   }
-  let num = settings.next_return_number;
+  let num = Number(settings.next_return_number);
   let candidate = `RET-${num}`;
-  while (db.prepare("SELECT 1 FROM returns WHERE return_number = ?").get(candidate)) {
+  while (await db.get("SELECT 1 AS ok FROM returns WHERE return_number = ?", [candidate])) {
     num++;
     candidate = `RET-${num}`;
   }
-  db.prepare("UPDATE business_settings SET next_return_number = ?, updated_at = ? WHERE id = 1").run(
+  await db.run("UPDATE business_settings SET next_return_number = ?, updated_at = ? WHERE id = 1", [
     num + 1,
-    timestampPKT()
-  );
+    timestampPKT(),
+  ]);
   return candidate;
 }
 
 /** Calculate exact customer balance directly from customer_ledger */
-export function getCustomerBalance(customerId: number, db: DatabaseSync = getDb()): number {
-  const row = db
-    .prepare(
-      `SELECT COALESCE(SUM(debit), 0) AS total_debit, COALESCE(SUM(credit), 0) AS total_credit
-       FROM customer_ledger WHERE customer_id = ?`
-    )
-    .get(customerId) as { total_debit: number; total_credit: number };
-  return subMoney(row.total_debit || 0, row.total_credit || 0);
+export async function getCustomerBalance(customerId: number, db?: DbClient): Promise<number> {
+  const conn = db ?? (await getDb());
+  const row = await conn.get<{ total_debit: number; total_credit: number }>(
+    `SELECT COALESCE(SUM(debit), 0) AS total_debit, COALESCE(SUM(credit), 0) AS total_credit
+     FROM customer_ledger WHERE customer_id = ?`,
+    [customerId]
+  );
+  return subMoney(Number(row?.total_debit || 0), Number(row?.total_credit || 0));
 }
 
 /** Calculate exact supplier payable balance directly from supplier_ledger */
-export function getSupplierBalance(supplierId: number, db: DatabaseSync = getDb()): number {
-  const row = db
-    .prepare(
-      `SELECT COALESCE(SUM(credit), 0) AS total_credit, COALESCE(SUM(debit), 0) AS total_debit
-       FROM supplier_ledger WHERE supplier_id = ?`
-    )
-    .get(supplierId) as { total_credit: number; total_debit: number };
-  return subMoney(row.total_credit || 0, row.total_debit || 0);
+export async function getSupplierBalance(supplierId: number, db?: DbClient): Promise<number> {
+  const conn = db ?? (await getDb());
+  const row = await conn.get<{ total_credit: number; total_debit: number }>(
+    `SELECT COALESCE(SUM(credit), 0) AS total_credit, COALESCE(SUM(debit), 0) AS total_debit
+     FROM supplier_ledger WHERE supplier_id = ?`,
+    [supplierId]
+  );
+  return subMoney(Number(row?.total_credit || 0), Number(row?.total_debit || 0));
 }
 
 /** Recompute chronological running_balance on customer_ledger */
-export function recalculateCustomerLedger(customerId: number, db: DatabaseSync = getDb()): number {
-  const rows = db
-    .prepare(
-      `SELECT id, debit, credit FROM customer_ledger
-       WHERE customer_id = ?
-       ORDER BY entry_date ASC, id ASC`
-    )
-    .all(customerId) as Array<{ id: number; debit: number; credit: number }>;
+export async function recalculateCustomerLedger(customerId: number, db?: DbClient): Promise<number> {
+  const conn = db ?? (await getDb());
+  const rows = await conn.query<{ id: number; debit: number; credit: number }>(
+    `SELECT id, debit, credit FROM customer_ledger
+     WHERE customer_id = ?
+     ORDER BY entry_date ASC, id ASC`,
+    [customerId]
+  );
 
   let running = 0;
-  const upd = db.prepare("UPDATE customer_ledger SET running_balance = ? WHERE id = ?");
   for (const r of rows) {
-    running = subMoney(addMoney(running, r.debit), r.credit);
-    upd.run(running, r.id);
+    running = subMoney(addMoney(running, Number(r.debit)), Number(r.credit));
+    await conn.run("UPDATE customer_ledger SET running_balance = ? WHERE id = ?", [running, r.id]);
   }
   return running;
 }
 
 /** Recompute chronological running_balance on supplier_ledger */
-export function recalculateSupplierLedger(supplierId: number, db: DatabaseSync = getDb()): number {
-  const rows = db
-    .prepare(
-      `SELECT id, debit, credit FROM supplier_ledger
-       WHERE supplier_id = ?
-       ORDER BY entry_date ASC, id ASC`
-    )
-    .all(supplierId) as Array<{ id: number; debit: number; credit: number }>;
+export async function recalculateSupplierLedger(supplierId: number, db?: DbClient): Promise<number> {
+  const conn = db ?? (await getDb());
+  const rows = await conn.query<{ id: number; debit: number; credit: number }>(
+    `SELECT id, debit, credit FROM supplier_ledger
+     WHERE supplier_id = ?
+     ORDER BY entry_date ASC, id ASC`,
+    [supplierId]
+  );
 
   let running = 0;
-  const upd = db.prepare("UPDATE supplier_ledger SET running_balance = ? WHERE id = ?");
   for (const r of rows) {
-    running = subMoney(addMoney(running, r.credit), r.debit);
-    upd.run(running, r.id);
+    running = subMoney(addMoney(running, Number(r.credit)), Number(r.debit));
+    await conn.run("UPDATE supplier_ledger SET running_balance = ? WHERE id = ?", [running, r.id]);
   }
   return running;
 }
 
 /** Append entry to customer_ledger and recalculate running balances */
-export function addCustomerLedgerEntry(
-  db: DatabaseSync,
+export async function addCustomerLedgerEntry(
+  db: DbClient,
   params: {
     customerId: number;
     entryDate: string;
@@ -220,33 +218,34 @@ export function addCustomerLedgerEntry(
     isDemo?: number;
     createdBy?: number | null;
   }
-): number {
+): Promise<number> {
   const debit = roundMoney(params.debit || 0);
   const credit = roundMoney(params.credit || 0);
-  db.prepare(`
-    INSERT INTO customer_ledger (
+  await db.run(
+    `INSERT INTO customer_ledger (
       customer_id, entry_date, transaction_type, reference_id, reference_number,
       description, debit, credit, running_balance, is_demo, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-  `).run(
-    params.customerId,
-    params.entryDate,
-    params.transactionType,
-    params.referenceId ?? null,
-    params.referenceNumber || "",
-    params.description,
-    debit,
-    credit,
-    params.isDemo ?? 0,
-    params.createdBy ?? null,
-    timestampPKT()
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    [
+      params.customerId,
+      params.entryDate,
+      params.transactionType,
+      params.referenceId ?? null,
+      params.referenceNumber || "",
+      params.description,
+      debit,
+      credit,
+      params.isDemo ?? 0,
+      params.createdBy ?? null,
+      timestampPKT(),
+    ]
   );
   return recalculateCustomerLedger(params.customerId, db);
 }
 
 /** Append entry to supplier_ledger and recalculate running balances */
-export function addSupplierLedgerEntry(
-  db: DatabaseSync,
+export async function addSupplierLedgerEntry(
+  db: DbClient,
   params: {
     supplierId: number;
     entryDate: string;
@@ -259,41 +258,41 @@ export function addSupplierLedgerEntry(
     isDemo?: number;
     createdBy?: number | null;
   }
-): number {
+): Promise<number> {
   const debit = roundMoney(params.debit || 0);
   const credit = roundMoney(params.credit || 0);
-  db.prepare(`
-    INSERT INTO supplier_ledger (
+  await db.run(
+    `INSERT INTO supplier_ledger (
       supplier_id, entry_date, transaction_type, reference_id, reference_number,
       description, debit, credit, running_balance, is_demo, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-  `).run(
-    params.supplierId,
-    params.entryDate,
-    params.transactionType,
-    params.referenceId ?? null,
-    params.referenceNumber || "",
-    params.description,
-    debit,
-    credit,
-    params.isDemo ?? 0,
-    params.createdBy ?? null,
-    timestampPKT()
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    [
+      params.supplierId,
+      params.entryDate,
+      params.transactionType,
+      params.referenceId ?? null,
+      params.referenceNumber || "",
+      params.description,
+      debit,
+      credit,
+      params.isDemo ?? 0,
+      params.createdBy ?? null,
+      timestampPKT(),
+    ]
   );
   return recalculateSupplierLedger(params.supplierId, db);
 }
 
 /**
  * Atomic stock movement writer + weighted average cost updater.
- * Ensures current_stock_eggs always matches sum of stock_movements.
  */
-export function recordStockMovement(
-  db: DatabaseSync,
+export async function recordStockMovement(
+  db: DbClient,
   params: {
     categoryId: number;
     movementDate: string;
     movementType: string;
-    quantityEggs: number; // positive for stock IN, negative for stock OUT
+    quantityEggs: number;
     unitCostPerEgg?: number;
     updateAvgCost?: boolean;
     referenceType?: string;
@@ -303,15 +302,14 @@ export function recordStockMovement(
     isDemo?: number;
     createdBy?: number | null;
   }
-): { newStockEggs: number; avgCostPerEgg: number } {
-  const cat = getCategoryUnitConfig(params.categoryId, db);
+): Promise<{ newStockEggs: number; avgCostPerEgg: number }> {
+  const cat = await getCategoryUnitConfig(params.categoryId, db);
   const oldStock = cat.current_stock_eggs;
   const newStock = oldStock + Math.round(params.quantityEggs);
 
   let newAvgCost = cat.avg_cost_per_egg;
   const incomingCost = params.unitCostPerEgg ?? cat.avg_cost_per_egg;
 
-  // Weighted average cost update on positive incoming stock with cost
   if (params.updateAvgCost && params.quantityEggs > 0 && incomingCost > 0) {
     if (oldStock <= 0) {
       newAvgCost = roundRate(incomingCost);
@@ -322,32 +320,34 @@ export function recordStockMovement(
     }
   }
 
-  db.prepare(`
-    UPDATE egg_categories
-    SET current_stock_eggs = ?, avg_cost_per_egg = ?, updated_at = ?
-    WHERE id = ?
-  `).run(newStock, newAvgCost, timestampPKT(), params.categoryId);
+  await db.run(
+    `UPDATE egg_categories
+     SET current_stock_eggs = ?, avg_cost_per_egg = ?, updated_at = ?
+     WHERE id = ?`,
+    [newStock, newAvgCost, timestampPKT(), params.categoryId]
+  );
 
-  db.prepare(`
-    INSERT INTO stock_movements (
+  await db.run(
+    `INSERT INTO stock_movements (
       category_id, movement_date, movement_type, quantity_eggs, balance_after_eggs,
       unit_cost_per_egg, reference_type, reference_id, reference_number,
       notes, is_demo, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    params.categoryId,
-    params.movementDate,
-    params.movementType,
-    Math.round(params.quantityEggs),
-    newStock,
-    roundRate(incomingCost),
-    params.referenceType || "",
-    params.referenceId ?? null,
-    params.referenceNumber || "",
-    params.notes || "",
-    params.isDemo ?? 0,
-    params.createdBy ?? null,
-    timestampPKT()
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      params.categoryId,
+      params.movementDate,
+      params.movementType,
+      Math.round(params.quantityEggs),
+      newStock,
+      roundRate(incomingCost),
+      params.referenceType || "",
+      params.referenceId ?? null,
+      params.referenceNumber || "",
+      params.notes || "",
+      params.isDemo ?? 0,
+      params.createdBy ?? null,
+      timestampPKT(),
+    ]
   );
 
   return { newStockEggs: newStock, avgCostPerEgg: newAvgCost };
@@ -357,7 +357,7 @@ export function recordStockMovement(
    SUPPLIERS & CUSTOMERS CREATION (WITH OPENING BALANCE LEDGER ENTRY)
    ============================================================================ */
 
-export function createSupplier(
+export async function createSupplier(
   data: {
     name: string;
     business_name?: string;
@@ -369,17 +369,15 @@ export function createSupplier(
     is_demo?: number;
   },
   actor: Actor
-): number {
-  return withTransaction((db) => {
+): Promise<number> {
+  return withTransaction(async (db) => {
     const now = timestampPKT();
     const opening = roundMoney(data.opening_balance || 0);
-    const res = db
-      .prepare(
-        `INSERT INTO suppliers (
-          name, business_name, phone, address, city, opening_balance, notes, is_active, is_demo, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-      )
-      .run(
+    const supplierId = await db.insert(
+      `INSERT INTO suppliers (
+        name, business_name, phone, address, city, opening_balance, notes, is_active, is_demo, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      [
         data.name.trim(),
         data.business_name?.trim() || "",
         data.phone?.trim() || "",
@@ -389,12 +387,12 @@ export function createSupplier(
         data.notes?.trim() || "",
         data.is_demo ?? 0,
         now,
-        now
-      );
-    const supplierId = Number(res.lastInsertRowid);
+        now,
+      ]
+    );
 
     if (opening !== 0) {
-      addSupplierLedgerEntry(db, {
+      await addSupplierLedgerEntry(db, {
         supplierId,
         entryDate: todayPKT(),
         transactionType: "opening_balance",
@@ -408,7 +406,7 @@ export function createSupplier(
       });
     }
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CREATE_SUPPLIER",
@@ -421,7 +419,7 @@ export function createSupplier(
   });
 }
 
-export function createCustomer(
+export async function createCustomer(
   data: {
     shop_name: string;
     owner_name?: string;
@@ -435,18 +433,16 @@ export function createCustomer(
     is_demo?: number;
   },
   actor: Actor
-): number {
-  return withTransaction((db) => {
+): Promise<number> {
+  return withTransaction(async (db) => {
     const now = timestampPKT();
     const opening = roundMoney(data.opening_balance || 0);
     const creditLimit = roundMoney(data.credit_limit || 0);
-    const res = db
-      .prepare(
-        `INSERT INTO customers (
-          shop_name, owner_name, phone, address, area, city, opening_balance, credit_limit, notes, is_active, is_demo, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-      )
-      .run(
+    const customerId = await db.insert(
+      `INSERT INTO customers (
+        shop_name, owner_name, phone, address, area, city, opening_balance, credit_limit, notes, is_active, is_demo, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      [
         data.shop_name.trim(),
         data.owner_name?.trim() || "",
         data.phone?.trim() || "",
@@ -458,12 +454,12 @@ export function createCustomer(
         data.notes?.trim() || "",
         data.is_demo ?? 0,
         now,
-        now
-      );
-    const customerId = Number(res.lastInsertRowid);
+        now,
+      ]
+    );
 
     if (opening !== 0) {
-      addCustomerLedgerEntry(db, {
+      await addCustomerLedgerEntry(db, {
         customerId,
         entryDate: todayPKT(),
         transactionType: "opening_balance",
@@ -477,7 +473,7 @@ export function createCustomer(
       });
     }
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CREATE_CUSTOMER",
@@ -516,28 +512,30 @@ export interface CreatePurchaseInput {
   is_demo?: number;
 }
 
-export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
-  return withTransaction((db) => {
+export async function createPurchase(input: CreatePurchaseInput, actor: Actor) {
+  return withTransaction(async (db) => {
     if (!input.items || input.items.length === 0) {
       throw new Error("At least one egg category item is required for a purchase.");
     }
 
-    const supplier = db
-      .prepare("SELECT id, name, business_name FROM suppliers WHERE id = ?")
-      .get(input.supplier_id) as { id: number; name: string; business_name: string } | undefined;
+    const supplier = await db.get<{ id: number; name: string; business_name: string }>(
+      "SELECT id, name, business_name FROM suppliers WHERE id = ?",
+      [input.supplier_id]
+    );
     if (!supplier) {
       throw new Error("Selected supplier does not exist.");
     }
 
     const purchaseDate = input.purchase_date || todayPKT();
-    const invoiceNumber = generateNextNumber(db, "purchase");
+    const invoiceNumber = await generateNextNumber(db, "purchase");
     const now = timestampPKT();
 
     let totalEggsAll = 0;
     let subtotal = 0;
 
-    const computedItems = input.items.map((item) => {
-      const cat = getCategoryUnitConfig(item.category_id, db);
+    const computedItems = [];
+    for (const item of input.items) {
+      const cat = await getCategoryUnitConfig(item.category_id, db);
       const cartons = Math.max(0, Math.floor(item.cartons || 0));
       const trays = Math.max(0, Math.floor(item.trays || 0));
       const dozens = Math.max(0, Math.floor(item.dozens || 0));
@@ -557,7 +555,7 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
       totalEggsAll += itemEggs;
       subtotal = addMoney(subtotal, lineTotal);
 
-      return {
+      computedItems.push({
         category_id: cat.id,
         category_name: cat.name,
         cartons,
@@ -568,8 +566,8 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
         rate_unit: item.rate_unit,
         purchase_rate: rate,
         line_total: lineTotal,
-      };
-    });
+      });
+    }
 
     const discount = roundMoney(Math.max(0, input.discount || 0));
     const additionalExpenses = roundMoney(Math.max(0, input.additional_expenses || 0));
@@ -577,19 +575,15 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
     const amountPaid = roundMoney(Math.max(0, input.amount_paid || 0));
     const remainingBalance = subMoney(finalAmount, amountPaid);
     const paymentMethod = input.payment_method || "Cash";
-
-    // Allocate net cost (after discount & additional expenses) proportionally across total eggs for true landed cost per egg
     const netAdjustment = subMoney(additionalExpenses, discount);
 
-    const res = db
-      .prepare(
-        `INSERT INTO purchases (
-          invoice_number, purchase_date, supplier_id, total_eggs, subtotal,
-          discount, additional_expenses, final_amount, amount_paid, remaining_balance,
-          payment_method, status, notes, is_demo, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`
-      )
-      .run(
+    const purchaseId = await db.insert(
+      `INSERT INTO purchases (
+        invoice_number, purchase_date, supplier_id, total_eggs, subtotal,
+        discount, additional_expenses, final_amount, amount_paid, remaining_balance,
+        payment_method, status, notes, is_demo, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+      [
         invoiceNumber,
         purchaseDate,
         supplier.id,
@@ -605,38 +599,36 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
         input.is_demo ?? 0,
         actor.id,
         now,
-        now
-      );
-    const purchaseId = Number(res.lastInsertRowid);
-
-    const insertItem = db.prepare(`
-      INSERT INTO purchase_items (
-        purchase_id, category_id, cartons, trays, dozens, pieces,
-        total_eggs, rate_unit, purchase_rate, line_total, cost_per_egg
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+        now,
+      ]
+    );
 
     for (const ci of computedItems) {
       const share = totalEggsAll > 0 ? (ci.total_eggs / totalEggsAll) * netAdjustment : 0;
       const landedLineCost = Math.max(0, ci.line_total + share);
       const costPerEgg = roundRate(landedLineCost / ci.total_eggs);
 
-      insertItem.run(
-        purchaseId,
-        ci.category_id,
-        ci.cartons,
-        ci.trays,
-        ci.dozens,
-        ci.pieces,
-        ci.total_eggs,
-        ci.rate_unit,
-        ci.purchase_rate,
-        ci.line_total,
-        costPerEgg
+      await db.run(
+        `INSERT INTO purchase_items (
+          purchase_id, category_id, cartons, trays, dozens, pieces,
+          total_eggs, rate_unit, purchase_rate, line_total, cost_per_egg
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          purchaseId,
+          ci.category_id,
+          ci.cartons,
+          ci.trays,
+          ci.dozens,
+          ci.pieces,
+          ci.total_eggs,
+          ci.rate_unit,
+          ci.purchase_rate,
+          ci.line_total,
+          costPerEgg,
+        ]
       );
 
-      // Automatically increase stock & update weighted average cost
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         categoryId: ci.category_id,
         movementDate: purchaseDate,
         movementType: "purchase",
@@ -652,8 +644,7 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
       });
     }
 
-    // Add purchase to supplier ledger (Credit = we owe supplier)
-    addSupplierLedgerEntry(db, {
+    await addSupplierLedgerEntry(db, {
       supplierId: supplier.id,
       entryDate: purchaseDate,
       transactionType: "purchase",
@@ -666,17 +657,14 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
       createdBy: actor.id,
     });
 
-    // If paid on purchase, record payment + debit supplier ledger
     if (amountPaid > 0) {
-      const receiptNumber = generateNextNumber(db, "payment");
-      const payRes = db
-        .prepare(
-          `INSERT INTO payments (
-            receipt_number, party_type, supplier_id, purchase_id, payment_date,
-            amount, payment_method, reference_number, notes, status, is_demo, created_by, created_at
-          ) VALUES (?, 'supplier', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-        )
-        .run(
+      const receiptNumber = await generateNextNumber(db, "payment");
+      const paymentId = await db.insert(
+        `INSERT INTO payments (
+          receipt_number, party_type, supplier_id, purchase_id, payment_date,
+          amount, payment_method, reference_number, notes, status, is_demo, created_by, created_at
+        ) VALUES (?, 'supplier', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [
           receiptNumber,
           supplier.id,
           purchaseId,
@@ -687,11 +675,11 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
           `Payment with purchase ${invoiceNumber}`,
           input.is_demo ?? 0,
           actor.id,
-          now
-        );
-      const paymentId = Number(payRes.lastInsertRowid);
+          now,
+        ]
+      );
 
-      addSupplierLedgerEntry(db, {
+      await addSupplierLedgerEntry(db, {
         supplierId: supplier.id,
         entryDate: purchaseDate,
         transactionType: "payment",
@@ -705,7 +693,7 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
       });
     }
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CREATE_PURCHASE",
@@ -728,34 +716,35 @@ export function createPurchase(input: CreatePurchaseInput, actor: Actor) {
       final_amount: finalAmount,
       amount_paid: amountPaid,
       remaining_balance: remainingBalance,
-      supplier_balance: getSupplierBalance(supplier.id, db),
+      supplier_balance: await getSupplierBalance(supplier.id, db),
     };
   });
 }
 
-export function cancelPurchase(purchaseId: number, reason: string, actor: Actor) {
-  return withTransaction((db) => {
-    const purchase = db
-      .prepare("SELECT * FROM purchases WHERE id = ?")
-      .get(purchaseId) as Record<string, unknown> | undefined;
+export async function cancelPurchase(purchaseId: number, reason: string, actor: Actor) {
+  return withTransaction(async (db) => {
+    const purchase = await db.get<Record<string, unknown>>(
+      "SELECT * FROM purchases WHERE id = ?",
+      [purchaseId]
+    );
     if (!purchase) throw new Error("Purchase not found.");
     if (purchase.status === "cancelled") throw new Error("Purchase is already cancelled.");
 
-    const items = db
-      .prepare("SELECT * FROM purchase_items WHERE purchase_id = ?")
-      .all(purchaseId) as Array<{ category_id: number; total_eggs: number; cost_per_egg: number }>;
+    const items = await db.query<{ category_id: number; total_eggs: number; cost_per_egg: number }>(
+      "SELECT category_id, total_eggs, cost_per_egg FROM purchase_items WHERE purchase_id = ?",
+      [purchaseId]
+    );
 
     const today = todayPKT();
     const invNo = String(purchase.invoice_number);
 
-    // Reverse stock
     for (const item of items) {
-      recordStockMovement(db, {
-        categoryId: item.category_id,
+      await recordStockMovement(db, {
+        categoryId: Number(item.category_id),
         movementDate: today,
         movementType: "purchase_reversal",
-        quantityEggs: -item.total_eggs,
-        unitCostPerEgg: item.cost_per_egg,
+        quantityEggs: -Number(item.total_eggs),
+        unitCostPerEgg: Number(item.cost_per_egg),
         referenceType: "purchase_reversal",
         referenceId: purchaseId,
         referenceNumber: invNo,
@@ -765,8 +754,7 @@ export function cancelPurchase(purchaseId: number, reason: string, actor: Actor)
       });
     }
 
-    // Reverse supplier ledger purchase credit (with debit)
-    addSupplierLedgerEntry(db, {
+    await addSupplierLedgerEntry(db, {
       supplierId: Number(purchase.supplier_id),
       entryDate: today,
       transactionType: "purchase_reversal",
@@ -779,33 +767,33 @@ export function cancelPurchase(purchaseId: number, reason: string, actor: Actor)
       createdBy: actor.id,
     });
 
-    // Reverse linked upfront payment if any
-    const linkedPayments = db
-      .prepare("SELECT * FROM payments WHERE purchase_id = ? AND status = 'active'")
-      .all(purchaseId) as Array<{ id: number; receipt_number: string; amount: number }>;
+    const linkedPayments = await db.query<{ id: number; receipt_number: string; amount: number }>(
+      "SELECT id, receipt_number, amount FROM payments WHERE purchase_id = ? AND status = 'active'",
+      [purchaseId]
+    );
     for (const p of linkedPayments) {
-      db.prepare("UPDATE payments SET status = 'cancelled' WHERE id = ?").run(p.id);
-      addSupplierLedgerEntry(db, {
+      await db.run("UPDATE payments SET status = 'cancelled' WHERE id = ?", [p.id]);
+      await addSupplierLedgerEntry(db, {
         supplierId: Number(purchase.supplier_id),
         entryDate: today,
         transactionType: "payment_reversal",
-        referenceId: p.id,
+        referenceId: Number(p.id),
         referenceNumber: p.receipt_number,
         description: `Reversal of Payment (${p.receipt_number}) for Cancelled Purchase ${invNo}`,
-        credit: p.amount,
+        credit: Number(p.amount),
         debit: 0,
         isDemo: Number(purchase.is_demo || 0),
         createdBy: actor.id,
       });
     }
 
-    db.prepare("UPDATE purchases SET status = 'cancelled', notes = ?, updated_at = ? WHERE id = ?").run(
+    await db.run("UPDATE purchases SET status = 'cancelled', notes = ?, updated_at = ? WHERE id = ?", [
       `${purchase.notes ? `${purchase.notes} | ` : ""}Cancelled: ${reason}`,
       timestampPKT(),
-      purchaseId
-    );
+      purchaseId,
+    ]);
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CANCEL_PURCHASE",
@@ -841,34 +829,33 @@ export interface CreateSaleInput {
   is_demo?: number;
 }
 
-export function createSale(input: CreateSaleInput, actor: Actor) {
-  return withTransaction((db) => {
+export async function createSale(input: CreateSaleInput, actor: Actor) {
+  return withTransaction(async (db) => {
     if (!input.items || input.items.length === 0) {
       throw new Error("Add at least one egg item to create an invoice.");
     }
 
-    const customer = db
-      .prepare("SELECT id, shop_name, credit_limit, is_active FROM customers WHERE id = ?")
-      .get(input.customer_id) as
-      | { id: number; shop_name: string; credit_limit: number; is_active: number }
-      | undefined;
+    const customer = await db.get<{ id: number; shop_name: string; credit_limit: number; is_active: number }>(
+      "SELECT id, shop_name, credit_limit, is_active FROM customers WHERE id = ?",
+      [input.customer_id]
+    );
     if (!customer) throw new Error("Selected shop/customer does not exist.");
 
-    const settings = getSettings(db);
+    const settings = await getSettings(db);
     const allowOverride = Boolean(input.override_stock) && Boolean(settings.allow_negative_stock_override);
 
     const saleDate = input.sale_date || todayPKT();
     const saleTime = timePKT();
-    const invoiceNumber = generateNextNumber(db, "invoice");
+    const invoiceNumber = await generateNextNumber(db, "invoice");
     const now = timestampPKT();
 
-    // Aggregate requested eggs per category to prevent multi-line over-selling
     const eggsByCat = new Map<number, number>();
     let totalEggsAll = 0;
     let subtotal = 0;
 
-    const computedItems = input.items.map((item) => {
-      const cat = getCategoryUnitConfig(item.category_id, db);
+    const computedItems = [];
+    for (const item of input.items) {
+      const cat = await getCategoryUnitConfig(item.category_id, db);
       const qty = Number(item.quantity);
       if (!Number.isFinite(qty) || qty <= 0) {
         throw new Error(`Quantity must be greater than zero for ${cat.name}.`);
@@ -888,7 +875,7 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
       totalEggsAll += itemEggs;
       subtotal = addMoney(subtotal, lineTotal);
 
-      return {
+      computedItems.push({
         category_id: cat.id,
         category_name: cat.name,
         quantity: qty,
@@ -898,12 +885,11 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
         rate_per_unit: rate,
         line_total: lineTotal,
         unit_cost_per_egg: cat.avg_cost_per_egg,
-      };
-    });
+      });
+    }
 
-    // Enforce available stock check unless authorized override is enabled
     for (const [catId, neededEggs] of eggsByCat.entries()) {
-      const cat = getCategoryUnitConfig(catId, db);
+      const cat = await getCategoryUnitConfig(catId, db);
       if (neededEggs > cat.current_stock_eggs && !allowOverride) {
         throw new Error(
           `Insufficient stock for ${cat.name}. Available: ${cat.current_stock_eggs} eggs, Requested: ${neededEggs} eggs. Enable Stock Override in Settings if authorized.`
@@ -913,7 +899,7 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
 
     const discount = roundMoney(Math.max(0, input.discount || 0));
     const grandTotal = Math.max(0, subMoney(subtotal, discount));
-    const previousBalance = getCustomerBalance(customer.id, db);
+    const previousBalance = await getCustomerBalance(customer.id, db);
     const totalPayable = addMoney(previousBalance, grandTotal);
     const amountReceived = roundMoney(Math.max(0, input.amount_received || 0));
     const remainingBalance = subMoney(totalPayable, amountReceived);
@@ -926,16 +912,14 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
       paymentStatus = "partial";
     }
 
-    const res = db
-      .prepare(
-        `INSERT INTO sales (
-          invoice_number, sale_date, sale_time, customer_id, total_eggs,
-          subtotal, discount, grand_total, previous_balance, total_payable,
-          amount_received, remaining_balance, payment_method, payment_status,
-          status, notes, override_stock, is_demo, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    const saleId = await db.insert(
+      `INSERT INTO sales (
+        invoice_number, sale_date, sale_time, customer_id, total_eggs,
+        subtotal, discount, grand_total, previous_balance, total_payable,
+        amount_received, remaining_balance, payment_method, payment_status,
+        status, notes, override_stock, is_demo, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+      [
         invoiceNumber,
         saleDate,
         saleTime,
@@ -955,32 +939,30 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
         input.is_demo ?? 0,
         actor.id,
         now,
-        now
-      );
-    const saleId = Number(res.lastInsertRowid);
-
-    const insertItem = db.prepare(`
-      INSERT INTO sale_items (
-        sale_id, category_id, quantity, unit, eggs_per_unit,
-        total_eggs, rate_per_unit, line_total, unit_cost_per_egg
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+        now,
+      ]
+    );
 
     for (const ci of computedItems) {
-      insertItem.run(
-        saleId,
-        ci.category_id,
-        ci.quantity,
-        ci.unit,
-        ci.eggs_per_unit,
-        ci.total_eggs,
-        ci.rate_per_unit,
-        ci.line_total,
-        ci.unit_cost_per_egg
+      await db.run(
+        `INSERT INTO sale_items (
+          sale_id, category_id, quantity, unit, eggs_per_unit,
+          total_eggs, rate_per_unit, line_total, unit_cost_per_egg
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          saleId,
+          ci.category_id,
+          ci.quantity,
+          ci.unit,
+          ci.eggs_per_unit,
+          ci.total_eggs,
+          ci.rate_per_unit,
+          ci.line_total,
+          ci.unit_cost_per_egg,
+        ]
       );
 
-      // 1. Automatically deduct sold eggs from stock
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         categoryId: ci.category_id,
         movementDate: saleDate,
         movementType: "sale",
@@ -995,8 +977,7 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
       });
     }
 
-    // 2. Add sale to selected shop's ledger (Debit increases balance owed)
-    addCustomerLedgerEntry(db, {
+    await addCustomerLedgerEntry(db, {
       customerId: customer.id,
       entryDate: saleDate,
       transactionType: "sale",
@@ -1009,17 +990,14 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
       createdBy: actor.id,
     });
 
-    // 3. Record received payment & update customer ledger (Credit reduces balance owed)
     if (amountReceived > 0) {
-      const receiptNumber = generateNextNumber(db, "payment");
-      const payRes = db
-        .prepare(
-          `INSERT INTO payments (
-            receipt_number, party_type, customer_id, sale_id, payment_date,
-            amount, payment_method, reference_number, notes, status, is_demo, created_by, created_at
-          ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-        )
-        .run(
+      const receiptNumber = await generateNextNumber(db, "payment");
+      const paymentId = await db.insert(
+        `INSERT INTO payments (
+          receipt_number, party_type, customer_id, sale_id, payment_date,
+          amount, payment_method, reference_number, notes, status, is_demo, created_by, created_at
+        ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [
           receiptNumber,
           customer.id,
           saleId,
@@ -1030,11 +1008,11 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
           `Payment received on invoice ${invoiceNumber}`,
           input.is_demo ?? 0,
           actor.id,
-          now
-        );
-      const paymentId = Number(payRes.lastInsertRowid);
+          now,
+        ]
+      );
 
-      addCustomerLedgerEntry(db, {
+      await addCustomerLedgerEntry(db, {
         customerId: customer.id,
         entryDate: saleDate,
         transactionType: "payment",
@@ -1048,9 +1026,9 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
       });
     }
 
-    const updatedBalance = getCustomerBalance(customer.id, db);
+    const updatedBalance = await getCustomerBalance(customer.id, db);
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CREATE_SALE",
@@ -1084,30 +1062,27 @@ export function createSale(input: CreateSaleInput, actor: Actor) {
   });
 }
 
-/** Cancel a sale by recording proper stock & ledger reversal entries (never hard-deletes) */
-export function cancelSale(saleId: number, reason: string, actor: Actor) {
-  return withTransaction((db) => {
-    const sale = db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId) as
-      | Record<string, unknown>
-      | undefined;
+export async function cancelSale(saleId: number, reason: string, actor: Actor) {
+  return withTransaction(async (db) => {
+    const sale = await db.get<Record<string, unknown>>("SELECT * FROM sales WHERE id = ?", [saleId]);
     if (!sale) throw new Error("Sale invoice not found.");
     if (sale.status === "cancelled") throw new Error("Invoice is already cancelled.");
 
-    const items = db
-      .prepare("SELECT * FROM sale_items WHERE sale_id = ?")
-      .all(saleId) as Array<{ category_id: number; total_eggs: number; unit_cost_per_egg: number }>;
+    const items = await db.query<{ category_id: number; total_eggs: number; unit_cost_per_egg: number }>(
+      "SELECT category_id, total_eggs, unit_cost_per_egg FROM sale_items WHERE sale_id = ?",
+      [saleId]
+    );
 
     const today = todayPKT();
     const invNo = String(sale.invoice_number);
 
-    // Reverse stock deduction (add eggs back)
     for (const item of items) {
-      recordStockMovement(db, {
-        categoryId: item.category_id,
+      await recordStockMovement(db, {
+        categoryId: Number(item.category_id),
         movementDate: today,
         movementType: "sale_reversal",
-        quantityEggs: item.total_eggs,
-        unitCostPerEgg: item.unit_cost_per_egg,
+        quantityEggs: Number(item.total_eggs),
+        unitCostPerEgg: Number(item.unit_cost_per_egg),
         referenceType: "sale_reversal",
         referenceId: saleId,
         referenceNumber: invNo,
@@ -1117,8 +1092,7 @@ export function cancelSale(saleId: number, reason: string, actor: Actor) {
       });
     }
 
-    // Reverse sale debit in customer ledger with a credit entry
-    addCustomerLedgerEntry(db, {
+    await addCustomerLedgerEntry(db, {
       customerId: Number(sale.customer_id),
       entryDate: today,
       transactionType: "sale_reversal",
@@ -1131,33 +1105,33 @@ export function cancelSale(saleId: number, reason: string, actor: Actor) {
       createdBy: actor.id,
     });
 
-    // Reverse any payment recorded directly on this invoice
-    const linkedPayments = db
-      .prepare("SELECT * FROM payments WHERE sale_id = ? AND status = 'active'")
-      .all(saleId) as Array<{ id: number; receipt_number: string; amount: number }>;
+    const linkedPayments = await db.query<{ id: number; receipt_number: string; amount: number }>(
+      "SELECT id, receipt_number, amount FROM payments WHERE sale_id = ? AND status = 'active'",
+      [saleId]
+    );
     for (const p of linkedPayments) {
-      db.prepare("UPDATE payments SET status = 'cancelled' WHERE id = ?").run(p.id);
-      addCustomerLedgerEntry(db, {
+      await db.run("UPDATE payments SET status = 'cancelled' WHERE id = ?", [p.id]);
+      await addCustomerLedgerEntry(db, {
         customerId: Number(sale.customer_id),
         entryDate: today,
         transactionType: "payment_reversal",
-        referenceId: p.id,
+        referenceId: Number(p.id),
         referenceNumber: p.receipt_number,
         description: `Reversal of Payment (${p.receipt_number}) for Cancelled Invoice ${invNo}`,
-        debit: p.amount,
+        debit: Number(p.amount),
         credit: 0,
         isDemo: Number(sale.is_demo || 0),
         createdBy: actor.id,
       });
     }
 
-    db.prepare("UPDATE sales SET status = 'cancelled', notes = ?, updated_at = ? WHERE id = ?").run(
+    await db.run("UPDATE sales SET status = 'cancelled', notes = ?, updated_at = ? WHERE id = ?", [
       `${sale.notes ? `${sale.notes} | ` : ""}Cancelled: ${reason}`,
       timestampPKT(),
-      saleId
-    );
+      saleId,
+    ]);
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CANCEL_SALE",
@@ -1170,15 +1144,9 @@ export function cancelSale(saleId: number, reason: string, actor: Actor) {
   });
 }
 
-/**
- * Edit an existing sale invoice atomically:
- * Reverses previous stock & ledger effects first, then applies updated items/totals/payment.
- */
-export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
-  return withTransaction((db) => {
-    const existing = db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId) as
-      | Record<string, unknown>
-      | undefined;
+export async function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
+  return withTransaction(async (db) => {
+    const existing = await db.get<Record<string, unknown>>("SELECT * FROM sales WHERE id = ?", [saleId]);
     if (!existing) throw new Error("Sale invoice not found.");
     if (existing.status === "cancelled") {
       throw new Error("Cannot edit a cancelled invoice.");
@@ -1188,20 +1156,20 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
     }
 
     const invNo = String(existing.invoice_number);
-    const oldItems = db
-      .prepare("SELECT * FROM sale_items WHERE sale_id = ?")
-      .all(saleId) as Array<{ category_id: number; total_eggs: number; unit_cost_per_egg: number }>;
+    const oldItems = await db.query<{ category_id: number; total_eggs: number; unit_cost_per_egg: number }>(
+      "SELECT category_id, total_eggs, unit_cost_per_egg FROM sale_items WHERE sale_id = ?",
+      [saleId]
+    );
 
     const editDate = input.sale_date || String(existing.sale_date);
 
-    // Step 1: Reverse previous stock deductions
     for (const item of oldItems) {
-      recordStockMovement(db, {
-        categoryId: item.category_id,
+      await recordStockMovement(db, {
+        categoryId: Number(item.category_id),
         movementDate: editDate,
         movementType: "sale_reversal",
-        quantityEggs: item.total_eggs,
-        unitCostPerEgg: item.unit_cost_per_egg,
+        quantityEggs: Number(item.total_eggs),
+        unitCostPerEgg: Number(item.unit_cost_per_egg),
         referenceType: "sale_edit_reversal",
         referenceId: saleId,
         referenceNumber: invNo,
@@ -1211,8 +1179,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
       });
     }
 
-    // Step 2: Reverse previous customer ledger debit + linked upfront payment
-    addCustomerLedgerEntry(db, {
+    await addCustomerLedgerEntry(db, {
       customerId: Number(existing.customer_id),
       entryDate: editDate,
       transactionType: "sale_reversal",
@@ -1225,39 +1192,41 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
       createdBy: actor.id,
     });
 
-    const oldPayments = db
-      .prepare("SELECT * FROM payments WHERE sale_id = ? AND status = 'active'")
-      .all(saleId) as Array<{ id: number; receipt_number: string; amount: number }>;
+    const oldPayments = await db.query<{ id: number; receipt_number: string; amount: number }>(
+      "SELECT id, receipt_number, amount FROM payments WHERE sale_id = ? AND status = 'active'",
+      [saleId]
+    );
     for (const p of oldPayments) {
-      db.prepare("UPDATE payments SET status = 'cancelled' WHERE id = ?").run(p.id);
-      addCustomerLedgerEntry(db, {
+      await db.run("UPDATE payments SET status = 'cancelled' WHERE id = ?", [p.id]);
+      await addCustomerLedgerEntry(db, {
         customerId: Number(existing.customer_id),
         entryDate: editDate,
         transactionType: "payment_reversal",
-        referenceId: p.id,
+        referenceId: Number(p.id),
         referenceNumber: p.receipt_number,
         description: `Edit Reversal of Payment (${p.receipt_number}) on ${invNo}`,
-        debit: p.amount,
+        debit: Number(p.amount),
         credit: 0,
         isDemo: Number(existing.is_demo || 0),
         createdBy: actor.id,
       });
     }
 
-    // Step 3: Validate new items and stock
-    const settings = getSettings(db);
+    const settings = await getSettings(db);
     const allowOverride = Boolean(input.override_stock) && Boolean(settings.allow_negative_stock_override);
-    const customer = db
-      .prepare("SELECT id, shop_name FROM customers WHERE id = ?")
-      .get(input.customer_id) as { id: number; shop_name: string } | undefined;
+    const customer = await db.get<{ id: number; shop_name: string }>(
+      "SELECT id, shop_name FROM customers WHERE id = ?",
+      [input.customer_id]
+    );
     if (!customer) throw new Error("Selected customer not found.");
 
     const eggsByCat = new Map<number, number>();
     let totalEggsAll = 0;
     let subtotal = 0;
 
-    const computedItems = input.items.map((item) => {
-      const cat = getCategoryUnitConfig(item.category_id, db);
+    const computedItems = [];
+    for (const item of input.items) {
+      const cat = await getCategoryUnitConfig(item.category_id, db);
       const qty = Number(item.quantity);
       if (!Number.isFinite(qty) || qty <= 0) throw new Error(`Invalid quantity for ${cat.name}.`);
       const rate = roundMoney(item.rate_per_unit);
@@ -1269,7 +1238,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
       totalEggsAll += itemEggs;
       subtotal = addMoney(subtotal, lineTotal);
 
-      return {
+      computedItems.push({
         category_id: cat.id,
         quantity: qty,
         unit: item.unit,
@@ -1278,11 +1247,11 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
         rate_per_unit: rate,
         line_total: lineTotal,
         unit_cost_per_egg: cat.avg_cost_per_egg,
-      };
-    });
+      });
+    }
 
     for (const [catId, neededEggs] of eggsByCat.entries()) {
-      const cat = getCategoryUnitConfig(catId, db);
+      const cat = await getCategoryUnitConfig(catId, db);
       if (neededEggs > cat.current_stock_eggs && !allowOverride) {
         throw new Error(
           `Insufficient stock for ${cat.name}. Available: ${cat.current_stock_eggs} eggs, Requested: ${neededEggs} eggs.`
@@ -1292,7 +1261,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
 
     const discount = roundMoney(Math.max(0, input.discount || 0));
     const grandTotal = Math.max(0, subMoney(subtotal, discount));
-    const previousBalance = getCustomerBalance(customer.id, db);
+    const previousBalance = await getCustomerBalance(customer.id, db);
     const totalPayable = addMoney(previousBalance, grandTotal);
     const amountReceived = roundMoney(Math.max(0, input.amount_received || 0));
     const remainingBalance = subMoney(totalPayable, amountReceived);
@@ -1305,53 +1274,54 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
           : "unpaid";
 
     const now = timestampPKT();
-    db.prepare(`
-      UPDATE sales SET
+    await db.run(
+      `UPDATE sales SET
         sale_date = ?, customer_id = ?, total_eggs = ?, subtotal = ?, discount = ?,
         grand_total = ?, previous_balance = ?, total_payable = ?, amount_received = ?,
         remaining_balance = ?, payment_method = ?, payment_status = ?, notes = ?,
         override_stock = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      editDate,
-      customer.id,
-      totalEggsAll,
-      subtotal,
-      discount,
-      grandTotal,
-      previousBalance,
-      totalPayable,
-      amountReceived,
-      remainingBalance,
-      paymentMethod,
-      paymentStatus,
-      input.notes?.trim() || "",
-      allowOverride ? 1 : 0,
-      now,
-      saleId
+      WHERE id = ?`,
+      [
+        editDate,
+        customer.id,
+        totalEggsAll,
+        subtotal,
+        discount,
+        grandTotal,
+        previousBalance,
+        totalPayable,
+        amountReceived,
+        remainingBalance,
+        paymentMethod,
+        paymentStatus,
+        input.notes?.trim() || "",
+        allowOverride ? 1 : 0,
+        now,
+        saleId,
+      ]
     );
 
-    db.prepare("DELETE FROM sale_items WHERE sale_id = ?").run(saleId);
-    const insertItem = db.prepare(`
-      INSERT INTO sale_items (
-        sale_id, category_id, quantity, unit, eggs_per_unit,
-        total_eggs, rate_per_unit, line_total, unit_cost_per_egg
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    await db.run("DELETE FROM sale_items WHERE sale_id = ?", [saleId]);
 
     for (const ci of computedItems) {
-      insertItem.run(
-        saleId,
-        ci.category_id,
-        ci.quantity,
-        ci.unit,
-        ci.eggs_per_unit,
-        ci.total_eggs,
-        ci.rate_per_unit,
-        ci.line_total,
-        ci.unit_cost_per_egg
+      await db.run(
+        `INSERT INTO sale_items (
+          sale_id, category_id, quantity, unit, eggs_per_unit,
+          total_eggs, rate_per_unit, line_total, unit_cost_per_egg
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          saleId,
+          ci.category_id,
+          ci.quantity,
+          ci.unit,
+          ci.eggs_per_unit,
+          ci.total_eggs,
+          ci.rate_per_unit,
+          ci.line_total,
+          ci.unit_cost_per_egg,
+        ]
       );
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         categoryId: ci.category_id,
         movementDate: editDate,
         movementType: "sale",
@@ -1366,7 +1336,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
       });
     }
 
-    addCustomerLedgerEntry(db, {
+    await addCustomerLedgerEntry(db, {
       customerId: customer.id,
       entryDate: editDate,
       transactionType: "sale",
@@ -1380,15 +1350,13 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
     });
 
     if (amountReceived > 0) {
-      const receiptNumber = generateNextNumber(db, "payment");
-      const payRes = db
-        .prepare(
-          `INSERT INTO payments (
-            receipt_number, party_type, customer_id, sale_id, payment_date,
-            amount, payment_method, reference_number, notes, status, is_demo, created_by, created_at
-          ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-        )
-        .run(
+      const receiptNumber = await generateNextNumber(db, "payment");
+      const paymentId = await db.insert(
+        `INSERT INTO payments (
+          receipt_number, party_type, customer_id, sale_id, payment_date,
+          amount, payment_method, reference_number, notes, status, is_demo, created_by, created_at
+        ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [
           receiptNumber,
           customer.id,
           saleId,
@@ -1399,13 +1367,14 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
           `Payment on updated invoice ${invNo}`,
           Number(existing.is_demo || 0),
           actor.id,
-          now
-        );
-      addCustomerLedgerEntry(db, {
+          now,
+        ]
+      );
+      await addCustomerLedgerEntry(db, {
         customerId: customer.id,
         entryDate: editDate,
         transactionType: "payment",
-        referenceId: Number(payRes.lastInsertRowid),
+        referenceId: paymentId,
         referenceNumber: receiptNumber,
         description: `Payment Received (Updated ${invNo}) via ${paymentMethod}`,
         debit: 0,
@@ -1415,7 +1384,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
       });
     }
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "EDIT_SALE",
@@ -1428,7 +1397,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
       id: saleId,
       invoice_number: invNo,
       grand_total: grandTotal,
-      remaining_balance: getCustomerBalance(customer.id, db),
+      remaining_balance: await getCustomerBalance(customer.id, db),
     };
   });
 }
@@ -1437,7 +1406,7 @@ export function editSale(saleId: number, input: CreateSaleInput, actor: Actor) {
    PAYMENTS (CUSTOMER RECOVERY & SUPPLIER PAYMENTS)
    ============================================================================ */
 
-export function recordPayment(
+export async function recordPayment(
   input: {
     party_type: "customer" | "supplier";
     customer_id?: number | null;
@@ -1451,30 +1420,29 @@ export function recordPayment(
   },
   actor: Actor
 ) {
-  return withTransaction((db) => {
+  return withTransaction(async (db) => {
     const amount = roundMoney(input.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Payment amount must be greater than zero.");
     }
     const paymentDate = input.payment_date || todayPKT();
-    const receiptNumber = generateNextNumber(db, "payment");
+    const receiptNumber = await generateNextNumber(db, "payment");
     const now = timestampPKT();
 
     if (input.party_type === "customer") {
       if (!input.customer_id) throw new Error("Select a shop/customer.");
-      const cust = db
-        .prepare("SELECT id, shop_name FROM customers WHERE id = ?")
-        .get(input.customer_id) as { id: number; shop_name: string } | undefined;
+      const cust = await db.get<{ id: number; shop_name: string }>(
+        "SELECT id, shop_name FROM customers WHERE id = ?",
+        [input.customer_id]
+      );
       if (!cust) throw new Error("Selected customer not found.");
 
-      const res = db
-        .prepare(
-          `INSERT INTO payments (
-            receipt_number, party_type, customer_id, payment_date, amount,
-            payment_method, reference_number, notes, status, is_demo, created_by, created_at
-          ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-        )
-        .run(
+      const paymentId = await db.insert(
+        `INSERT INTO payments (
+          receipt_number, party_type, customer_id, payment_date, amount,
+          payment_method, reference_number, notes, status, is_demo, created_by, created_at
+        ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [
           receiptNumber,
           cust.id,
           paymentDate,
@@ -1484,11 +1452,11 @@ export function recordPayment(
           input.notes?.trim() || "",
           input.is_demo ?? 0,
           actor.id,
-          now
-        );
-      const paymentId = Number(res.lastInsertRowid);
+          now,
+        ]
+      );
 
-      const newBalance = addCustomerLedgerEntry(db, {
+      const newBalance = await addCustomerLedgerEntry(db, {
         customerId: cust.id,
         entryDate: paymentDate,
         transactionType: "payment",
@@ -1501,7 +1469,7 @@ export function recordPayment(
         createdBy: actor.id,
       });
 
-      writeAuditLog({
+      await writeAuditLog({
         userId: actor.id,
         username: actor.username,
         action: "RECORD_CUSTOMER_PAYMENT",
@@ -1513,19 +1481,18 @@ export function recordPayment(
       return { id: paymentId, receipt_number: receiptNumber, new_balance: newBalance };
     } else {
       if (!input.supplier_id) throw new Error("Select a supplier.");
-      const sup = db
-        .prepare("SELECT id, name FROM suppliers WHERE id = ?")
-        .get(input.supplier_id) as { id: number; name: string } | undefined;
+      const sup = await db.get<{ id: number; name: string }>(
+        "SELECT id, name FROM suppliers WHERE id = ?",
+        [input.supplier_id]
+      );
       if (!sup) throw new Error("Selected supplier not found.");
 
-      const res = db
-        .prepare(
-          `INSERT INTO payments (
-            receipt_number, party_type, supplier_id, payment_date, amount,
-            payment_method, reference_number, notes, status, is_demo, created_by, created_at
-          ) VALUES (?, 'supplier', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-        )
-        .run(
+      const paymentId = await db.insert(
+        `INSERT INTO payments (
+          receipt_number, party_type, supplier_id, payment_date, amount,
+          payment_method, reference_number, notes, status, is_demo, created_by, created_at
+        ) VALUES (?, 'supplier', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [
           receiptNumber,
           sup.id,
           paymentDate,
@@ -1535,11 +1502,11 @@ export function recordPayment(
           input.notes?.trim() || "",
           input.is_demo ?? 0,
           actor.id,
-          now
-        );
-      const paymentId = Number(res.lastInsertRowid);
+          now,
+        ]
+      );
 
-      const newBalance = addSupplierLedgerEntry(db, {
+      const newBalance = await addSupplierLedgerEntry(db, {
         supplierId: sup.id,
         entryDate: paymentDate,
         transactionType: "payment",
@@ -1552,7 +1519,7 @@ export function recordPayment(
         createdBy: actor.id,
       });
 
-      writeAuditLog({
+      await writeAuditLog({
         userId: actor.id,
         username: actor.username,
         action: "RECORD_SUPPLIER_PAYMENT",
@@ -1566,11 +1533,9 @@ export function recordPayment(
   });
 }
 
-export function cancelPayment(paymentId: number, reason: string, actor: Actor) {
-  return withTransaction((db) => {
-    const pay = db.prepare("SELECT * FROM payments WHERE id = ?").get(paymentId) as
-      | Record<string, unknown>
-      | undefined;
+export async function cancelPayment(paymentId: number, reason: string, actor: Actor) {
+  return withTransaction(async (db) => {
+    const pay = await db.get<Record<string, unknown>>("SELECT * FROM payments WHERE id = ?", [paymentId]);
     if (!pay) throw new Error("Payment record not found.");
     if (pay.status === "cancelled") throw new Error("Payment is already cancelled.");
 
@@ -1578,13 +1543,13 @@ export function cancelPayment(paymentId: number, reason: string, actor: Actor) {
     const receiptNo = String(pay.receipt_number);
     const amount = Number(pay.amount);
 
-    db.prepare("UPDATE payments SET status = 'cancelled', notes = ? WHERE id = ?").run(
+    await db.run("UPDATE payments SET status = 'cancelled', notes = ? WHERE id = ?", [
       `${pay.notes ? `${pay.notes} | ` : ""}Cancelled: ${reason}`,
-      paymentId
-    );
+      paymentId,
+    ]);
 
     if (pay.party_type === "customer" && pay.customer_id) {
-      addCustomerLedgerEntry(db, {
+      await addCustomerLedgerEntry(db, {
         customerId: Number(pay.customer_id),
         entryDate: today,
         transactionType: "payment_reversal",
@@ -1597,7 +1562,7 @@ export function cancelPayment(paymentId: number, reason: string, actor: Actor) {
         createdBy: actor.id,
       });
     } else if (pay.party_type === "supplier" && pay.supplier_id) {
-      addSupplierLedgerEntry(db, {
+      await addSupplierLedgerEntry(db, {
         supplierId: Number(pay.supplier_id),
         entryDate: today,
         transactionType: "payment_reversal",
@@ -1611,7 +1576,7 @@ export function cancelPayment(paymentId: number, reason: string, actor: Actor) {
       });
     }
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CANCEL_PAYMENT",
@@ -1628,7 +1593,7 @@ export function cancelPayment(paymentId: number, reason: string, actor: Actor) {
    STOCK ADJUSTMENTS (OPENING STOCK, MANUAL ADD/SUBTRACT, DAMAGED)
    ============================================================================ */
 
-export function createStockAdjustment(
+export async function createStockAdjustment(
   input: {
     category_id: number;
     adjustment_date?: string;
@@ -1644,8 +1609,8 @@ export function createStockAdjustment(
   },
   actor: Actor
 ) {
-  return withTransaction((db) => {
-    const cat = getCategoryUnitConfig(input.category_id, db);
+  return withTransaction(async (db) => {
+    const cat = await getCategoryUnitConfig(input.category_id, db);
     const cartons = Math.max(0, Math.floor(input.cartons || 0));
     const trays = Math.max(0, Math.floor(input.trays || 0));
     const dozens = Math.max(0, Math.floor(input.dozens || 0));
@@ -1673,14 +1638,12 @@ export function createStockAdjustment(
           : roundRate(cat.default_purchase_rate_tray / cat.trayEggs);
     const totalCost = roundMoney(absEggs * unitCost);
 
-    const res = db
-      .prepare(
-        `INSERT INTO stock_adjustments (
-          category_id, adjustment_date, adjustment_type, cartons, trays, dozens, pieces,
-          quantity_eggs, unit_cost_per_egg, total_cost, reason, notes, is_demo, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    const adjId = await db.insert(
+      `INSERT INTO stock_adjustments (
+        category_id, adjustment_date, adjustment_type, cartons, trays, dozens, pieces,
+        quantity_eggs, unit_cost_per_egg, total_cost, reason, notes, is_demo, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         cat.id,
         adjDate,
         input.adjustment_type,
@@ -1695,9 +1658,9 @@ export function createStockAdjustment(
         input.notes?.trim() || "",
         input.is_demo ?? 0,
         actor.id,
-        timestampPKT()
-      );
-    const adjId = Number(res.lastInsertRowid);
+        timestampPKT(),
+      ]
+    );
 
     const movementType =
       input.adjustment_type === "opening"
@@ -1708,7 +1671,7 @@ export function createStockAdjustment(
             ? "adjustment_in"
             : "adjustment_out";
 
-    const mv = recordStockMovement(db, {
+    const mv = await recordStockMovement(db, {
       categoryId: cat.id,
       movementDate: adjDate,
       movementType,
@@ -1723,7 +1686,7 @@ export function createStockAdjustment(
       createdBy: actor.id,
     });
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "STOCK_ADJUSTMENT",
@@ -1740,7 +1703,7 @@ export function createStockAdjustment(
    RETURNS & DAMAGED EGGS
    ============================================================================ */
 
-export function createReturnOrDamage(
+export async function createReturnOrDamage(
   input: {
     return_type: "customer_return" | "supplier_return" | "damaged" | "expired";
     return_date?: string;
@@ -1759,8 +1722,8 @@ export function createReturnOrDamage(
   },
   actor: Actor
 ) {
-  return withTransaction((db) => {
-    const cat = getCategoryUnitConfig(input.category_id, db);
+  return withTransaction(async (db) => {
+    const cat = await getCategoryUnitConfig(input.category_id, db);
     const qty = Number(input.quantity);
     if (!Number.isFinite(qty) || qty <= 0) {
       throw new Error("Quantity must be greater than zero.");
@@ -1769,8 +1732,11 @@ export function createReturnOrDamage(
     if (totalEggs <= 0) throw new Error("Total eggs must be at least 1.");
 
     const returnDate = input.return_date || todayPKT();
-    const returnNumber = generateNextNumber(db, "return");
-    const unitCost = cat.avg_cost_per_egg > 0 ? cat.avg_cost_per_egg : roundRate(cat.default_purchase_rate_tray / cat.trayEggs);
+    const returnNumber = await generateNextNumber(db, "return");
+    const unitCost =
+      cat.avg_cost_per_egg > 0
+        ? cat.avg_cost_per_egg
+        : roundRate(cat.default_purchase_rate_tray / cat.trayEggs);
     const totalCost = roundMoney(totalEggs * unitCost);
     const refundAmount = roundMoney(Math.max(0, input.refund_amount || 0));
     const isSaleable = input.return_type === "customer_return" ? (input.is_saleable ? 1 : 0) : 0;
@@ -1792,16 +1758,14 @@ export function createReturnOrDamage(
       );
     }
 
-    const res = db
-      .prepare(
-        `INSERT INTO returns (
-          return_number, return_type, return_date, customer_id, supplier_id,
-          original_sale_id, original_purchase_id, category_id, quantity, unit,
-          total_eggs, is_saleable, refund_amount, unit_cost_per_egg, total_cost,
-          reason, notes, status, is_demo, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-      )
-      .run(
+    const returnId = await db.insert(
+      `INSERT INTO returns (
+        return_number, return_type, return_date, customer_id, supplier_id,
+        original_sale_id, original_purchase_id, category_id, quantity, unit,
+        total_eggs, is_saleable, refund_amount, unit_cost_per_egg, total_cost,
+        reason, notes, status, is_demo, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+      [
         returnNumber,
         input.return_type,
         returnDate,
@@ -1821,14 +1785,13 @@ export function createReturnOrDamage(
         input.notes?.trim() || "",
         input.is_demo ?? 0,
         actor.id,
-        timestampPKT()
-      );
-    const returnId = Number(res.lastInsertRowid);
+        timestampPKT(),
+      ]
+    );
 
     if (input.return_type === "customer_return") {
-      // Only increase stock if returned eggs are saleable
       if (isSaleable === 1) {
-        recordStockMovement(db, {
+        await recordStockMovement(db, {
           categoryId: cat.id,
           movementDate: returnDate,
           movementType: "return_customer_saleable",
@@ -1843,7 +1806,7 @@ export function createReturnOrDamage(
         });
       }
       if (refundAmount > 0 && input.customer_id) {
-        addCustomerLedgerEntry(db, {
+        await addCustomerLedgerEntry(db, {
           customerId: input.customer_id,
           entryDate: returnDate,
           transactionType: "return",
@@ -1857,7 +1820,7 @@ export function createReturnOrDamage(
         });
       }
     } else if (input.return_type === "supplier_return") {
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         categoryId: cat.id,
         movementDate: returnDate,
         movementType: "return_supplier",
@@ -1871,7 +1834,7 @@ export function createReturnOrDamage(
         createdBy: actor.id,
       });
       if (refundAmount > 0 && input.supplier_id) {
-        addSupplierLedgerEntry(db, {
+        await addSupplierLedgerEntry(db, {
           supplierId: input.supplier_id,
           entryDate: returnDate,
           transactionType: "return",
@@ -1885,8 +1848,7 @@ export function createReturnOrDamage(
         });
       }
     } else {
-      // damaged or expired: reduce available stock
-      recordStockMovement(db, {
+      await recordStockMovement(db, {
         categoryId: cat.id,
         movementDate: returnDate,
         movementType: "damage",
@@ -1901,7 +1863,7 @@ export function createReturnOrDamage(
       });
     }
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CREATE_RETURN_OR_DAMAGE",
@@ -1925,66 +1887,59 @@ export function createReturnOrDamage(
    DEMO DATA SEEDING & CLEAN REMOVAL
    ============================================================================ */
 
-export function hasDemoData(): boolean {
-  const db = getDb();
-  const s = (db.prepare("SELECT COUNT(*) as c FROM suppliers WHERE is_demo = 1").get() as { c: number }).c;
-  const c = (db.prepare("SELECT COUNT(*) as c FROM customers WHERE is_demo = 1").get() as { c: number }).c;
-  return s > 0 || c > 0;
+export async function hasDemoData(): Promise<boolean> {
+  const db = await getDb();
+  const s = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM suppliers WHERE is_demo = 1");
+  const c = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM customers WHERE is_demo = 1");
+  return Number(s?.c || 0) > 0 || Number(c?.c || 0) > 0;
 }
 
-export function clearDemoData(actor: Actor): { ok: boolean; message: string } {
-  return withTransaction((db) => {
-    // Delete demo transactional data in FK-safe order
-    db.prepare("DELETE FROM payments WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM customer_ledger WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM supplier_ledger WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM sale_items WHERE sale_id IN (SELECT id FROM sales WHERE is_demo = 1)").run();
-    db.prepare("DELETE FROM sales WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM purchase_items WHERE purchase_id IN (SELECT id FROM purchases WHERE is_demo = 1)").run();
-    db.prepare("DELETE FROM purchases WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM returns WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM stock_adjustments WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM stock_movements WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM expenses WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM customers WHERE is_demo = 1").run();
-    db.prepare("DELETE FROM suppliers WHERE is_demo = 1").run();
+export async function clearDemoData(actor: Actor): Promise<{ ok: boolean; message: string }> {
+  return withTransaction(async (db) => {
+    await db.run("DELETE FROM payments WHERE is_demo = 1");
+    await db.run("DELETE FROM customer_ledger WHERE is_demo = 1");
+    await db.run("DELETE FROM supplier_ledger WHERE is_demo = 1");
+    await db.run("DELETE FROM sale_items WHERE sale_id IN (SELECT id FROM sales WHERE is_demo = 1)");
+    await db.run("DELETE FROM sales WHERE is_demo = 1");
+    await db.run("DELETE FROM purchase_items WHERE purchase_id IN (SELECT id FROM purchases WHERE is_demo = 1)");
+    await db.run("DELETE FROM purchases WHERE is_demo = 1");
+    await db.run("DELETE FROM returns WHERE is_demo = 1");
+    await db.run("DELETE FROM stock_adjustments WHERE is_demo = 1");
+    await db.run("DELETE FROM stock_movements WHERE is_demo = 1");
+    await db.run("DELETE FROM expenses WHERE is_demo = 1");
+    await db.run("DELETE FROM customers WHERE is_demo = 1");
+    await db.run("DELETE FROM suppliers WHERE is_demo = 1");
 
-    // Recompute exact stock per category from remaining non-demo stock_movements
-    const cats = db.prepare("SELECT id, default_purchase_rate_tray, tray_eggs FROM egg_categories").all() as Array<{
-      id: number;
-      default_purchase_rate_tray: number;
-      tray_eggs: number;
-    }>;
+    const cats = await db.query<{ id: number; default_purchase_rate_tray: number; tray_eggs: number }>(
+      "SELECT id, default_purchase_rate_tray, tray_eggs FROM egg_categories"
+    );
     for (const cat of cats) {
-      const sumRow = db
-        .prepare("SELECT COALESCE(SUM(quantity_eggs), 0) AS total FROM stock_movements WHERE category_id = ?")
-        .get(cat.id) as { total: number };
-      const lastCostRow = db
-        .prepare(
-          `SELECT unit_cost_per_egg FROM stock_movements
-           WHERE category_id = ? AND quantity_eggs > 0 AND unit_cost_per_egg > 0
-           ORDER BY id DESC LIMIT 1`
-        )
-        .get(cat.id) as { unit_cost_per_egg: number } | undefined;
+      const sumRow = await db.get<{ total: number }>(
+        "SELECT COALESCE(SUM(quantity_eggs), 0) AS total FROM stock_movements WHERE category_id = ?",
+        [cat.id]
+      );
+      const lastCostRow = await db.get<{ unit_cost_per_egg: number }>(
+        `SELECT unit_cost_per_egg FROM stock_movements
+         WHERE category_id = ? AND quantity_eggs > 0 AND unit_cost_per_egg > 0
+         ORDER BY id DESC LIMIT 1`,
+        [cat.id]
+      );
       const avgCost = lastCostRow
-        ? lastCostRow.unit_cost_per_egg
-        : roundRate(cat.default_purchase_rate_tray / Math.max(1, cat.tray_eggs));
+        ? Number(lastCostRow.unit_cost_per_egg)
+        : roundRate(Number(cat.default_purchase_rate_tray) / Math.max(1, Number(cat.tray_eggs)));
 
-      db.prepare("UPDATE egg_categories SET current_stock_eggs = ?, avg_cost_per_egg = ?, updated_at = ? WHERE id = ?").run(
-        sumRow.total || 0,
-        avgCost,
-        timestampPKT(),
-        cat.id
+      await db.run(
+        "UPDATE egg_categories SET current_stock_eggs = ?, avg_cost_per_egg = ?, updated_at = ? WHERE id = ?",
+        [Number(sumRow?.total || 0), avgCost, timestampPKT(), cat.id]
       );
     }
 
-    // Recompute running balances for remaining real customers & suppliers
-    const remCustomers = db.prepare("SELECT id FROM customers").all() as Array<{ id: number }>;
-    for (const c of remCustomers) recalculateCustomerLedger(c.id, db);
-    const remSuppliers = db.prepare("SELECT id FROM suppliers").all() as Array<{ id: number }>;
-    for (const s of remSuppliers) recalculateSupplierLedger(s.id, db);
+    const remCustomers = await db.query<{ id: number }>("SELECT id FROM customers");
+    for (const c of remCustomers) await recalculateCustomerLedger(c.id, db);
+    const remSuppliers = await db.query<{ id: number }>("SELECT id FROM suppliers");
+    for (const s of remSuppliers) await recalculateSupplierLedger(s.id, db);
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "CLEAR_DEMO_DATA",
@@ -1996,17 +1951,16 @@ export function clearDemoData(actor: Actor): { ok: boolean; message: string } {
   });
 }
 
-export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
-  if (hasDemoData()) {
+export async function seedDemoData(actor: Actor): Promise<{ ok: boolean; message: string }> {
+  if (await hasDemoData()) {
     return { ok: true, message: "Sample demo data is already loaded." };
   }
 
-  return withTransaction((db) => {
+  return withTransaction(async (db) => {
     const today = todayPKT();
-    const cats = db.prepare("SELECT id, name FROM egg_categories ORDER BY sort_order ASC").all() as Array<{
-      id: number;
-      name: string;
-    }>;
+    const cats = await db.query<{ id: number; name: string }>(
+      "SELECT id, name FROM egg_categories ORDER BY sort_order ASC"
+    );
     const catByName = (name: string) => cats.find((c) => c.name === name)?.id || cats[0].id;
     const smallId = catByName("Small Eggs");
     const medId = catByName("Medium Eggs");
@@ -2014,8 +1968,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
     const jumboId = catByName("Jumbo Eggs");
     const desiId = catByName("Desi Eggs");
 
-    // 1. Suppliers
-    const sup1 = createSupplier(
+    const sup1 = await createSupplier(
       {
         name: "Haji Muhammad Akram",
         business_name: "Punjab Poultry Farms",
@@ -2028,7 +1981,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       },
       actor
     );
-    const sup2 = createSupplier(
+    const sup2 = await createSupplier(
       {
         name: "Chaudhry Tariq Mahmood",
         business_name: "Sadiqabad Organic Poultry",
@@ -2042,8 +1995,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    // 2. Purchases
-    createPurchase(
+    await createPurchase(
       {
         purchase_date: today,
         supplier_id: sup1,
@@ -2062,7 +2014,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    createPurchase(
+    await createPurchase(
       {
         purchase_date: today,
         supplier_id: sup2,
@@ -2080,8 +2032,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    // 3. Retail Shops / Customers
-    const shop1 = createCustomer(
+    const shop1 = await createCustomer(
       {
         shop_name: "Al Madina General Store",
         owner_name: "Muhammad Bilal",
@@ -2096,7 +2047,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       },
       actor
     );
-    const shop2 = createCustomer(
+    const shop2 = await createCustomer(
       {
         shop_name: "Bismillah Bakery & Mart",
         owner_name: "Hafiz Usman",
@@ -2111,7 +2062,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       },
       actor
     );
-    const shop3 = createCustomer(
+    const shop3 = await createCustomer(
       {
         shop_name: "Madni Super Store",
         owner_name: "Salman Ahmed",
@@ -2126,7 +2077,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       },
       actor
     );
-    const shop4 = createCustomer(
+    const shop4 = await createCustomer(
       {
         shop_name: "Lahore Fresh Mart",
         owner_name: "Kamran Siddiqui",
@@ -2142,8 +2093,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    // 4. Sales
-    createSale(
+    await createSale(
       {
         sale_date: today,
         customer_id: shop1,
@@ -2161,7 +2111,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    createSale(
+    await createSale(
       {
         sale_date: today,
         customer_id: shop2,
@@ -2178,7 +2128,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    createSale(
+    await createSale(
       {
         sale_date: today,
         customer_id: shop3,
@@ -2195,7 +2145,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    createSale(
+    await createSale(
       {
         sale_date: today,
         customer_id: shop4,
@@ -2212,8 +2162,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    // 5. Recovery Payment
-    recordPayment(
+    await recordPayment(
       {
         party_type: "customer",
         customer_id: shop2,
@@ -2227,8 +2176,7 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    // 6. Damaged eggs record
-    createReturnOrDamage(
+    await createReturnOrDamage(
       {
         return_type: "damaged",
         return_date: today,
@@ -2241,18 +2189,19 @@ export function seedDemoData(actor: Actor): { ok: boolean; message: string } {
       actor
     );
 
-    // 7. Expenses
     const now = timestampPKT();
-    db.prepare(
+    await db.run(
       `INSERT INTO expenses (expense_date, category, description, amount, payment_method, notes, status, is_demo, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`
-    ).run(today, "Fuel", "Delivery Suzuki Pickup Petrol", 2200, "Cash", "Morning route", actor.id, now);
-    db.prepare(
+       VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
+      [today, "Fuel", "Delivery Suzuki Pickup Petrol", 2200, "Cash", "Morning route", actor.id, now]
+    );
+    await db.run(
       `INSERT INTO expenses (expense_date, category, description, amount, payment_method, notes, status, is_demo, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`
-    ).run(today, "Loading / Unloading", "Farm truck unloading labour", 1500, "Cash", "2 helpers", actor.id, now);
+       VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
+      [today, "Loading / Unloading", "Farm truck unloading labour", 1500, "Cash", "2 helpers", actor.id, now]
+    );
 
-    writeAuditLog({
+    await writeAuditLog({
       userId: actor.id,
       username: actor.username,
       action: "SEED_DEMO_DATA",

@@ -37,12 +37,14 @@ export async function GET(req: Request) {
   const limit = Math.min(100, Math.max(10, Number(searchParams.get("limit") || 25)));
   const offset = (page - 1) * limit;
 
-  const db = getDb();
+  const db = await getDb();
   const where: string[] = [];
   const params: (string | number)[] = [];
 
   if (search) {
-    where.push("(s.invoice_number LIKE ? OR c.shop_name LIKE ? OR c.phone LIKE ?)");
+    where.push(
+      "(LOWER(s.invoice_number) LIKE LOWER(?) OR LOWER(c.shop_name) LIKE LOWER(?) OR LOWER(c.phone) LIKE LOWER(?))"
+    );
     const q = `%${search}%`;
     params.push(q, q, q);
   }
@@ -65,38 +67,43 @@ export async function GET(req: Request) {
 
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-  const agg = db
-    .prepare(
-      `SELECT COUNT(*) AS c,
-              COALESCE(SUM(CASE WHEN s.status = 'active' THEN s.grand_total ELSE 0 END), 0) AS total_sales,
-              COALESCE(SUM(CASE WHEN s.status = 'active' THEN s.amount_received ELSE 0 END), 0) AS total_received,
-              COALESCE(SUM(CASE WHEN s.status = 'active' THEN s.total_eggs ELSE 0 END), 0) AS total_eggs
-       FROM sales s JOIN customers c ON c.id = s.customer_id ${whereSql}`
-    )
-    .get(...params) as { c: number; total_sales: number; total_received: number; total_eggs: number };
+  const agg = (await db.get<{
+    c: number;
+    total_sales: number;
+    total_received: number;
+    total_eggs: number;
+  }>(
+    `SELECT COUNT(*) AS c,
+            COALESCE(SUM(CASE WHEN s.status = 'active' THEN s.grand_total ELSE 0 END), 0) AS total_sales,
+            COALESCE(SUM(CASE WHEN s.status = 'active' THEN s.amount_received ELSE 0 END), 0) AS total_received,
+            COALESCE(SUM(CASE WHEN s.status = 'active' THEN s.total_eggs ELSE 0 END), 0) AS total_eggs
+     FROM sales s JOIN customers c ON c.id = s.customer_id ${whereSql}`,
+    params
+  )) || { c: 0, total_sales: 0, total_received: 0, total_eggs: 0 };
 
-  const sales = db
-    .prepare(
-      `SELECT s.*, c.shop_name, c.phone AS customer_phone, c.area AS customer_area
-       FROM sales s
-       JOIN customers c ON c.id = s.customer_id
-       ${whereSql}
-       ORDER BY s.sale_date DESC, s.id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, limit, offset);
+  const sales = await db.query(
+    `SELECT s.*, c.shop_name, c.phone AS customer_phone, c.area AS customer_area
+     FROM sales s
+     JOIN customers c ON c.id = s.customer_id
+     ${whereSql}
+     ORDER BY s.sale_date DESC, s.id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  const totalCount = Number(agg.c || 0);
 
   return NextResponse.json({
     sales,
     summary: {
-      totalInvoices: agg.c,
-      totalSales: agg.total_sales,
-      totalReceived: agg.total_received,
-      totalEggs: agg.total_eggs,
+      totalInvoices: totalCount,
+      totalSales: Number(agg.total_sales || 0),
+      totalReceived: Number(agg.total_received || 0),
+      totalEggs: Number(agg.total_eggs || 0),
     },
-    total: agg.c,
+    total: totalCount,
     page,
-    totalPages: Math.max(1, Math.ceil(agg.c / limit)),
+    totalPages: Math.max(1, Math.ceil(totalCount / limit)),
   });
 }
 
@@ -110,7 +117,7 @@ export async function POST(req: Request) {
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid invoice data" }, { status: 400 });
     }
-    const result = createSale(parsed.data, { id: auth.user.id, username: auth.user.username });
+    const result = await createSale(parsed.data, { id: auth.user.id, username: auth.user.username });
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
     return NextResponse.json(
