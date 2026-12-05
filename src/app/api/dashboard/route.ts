@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
+
+export const dynamic = "force-dynamic";
 import { getDb } from "@/lib/db";
 import { getDateRangePKT, addDaysPKT, todayPKT } from "@/lib/pkt";
 import { roundMoney, subMoney } from "@/lib/money";

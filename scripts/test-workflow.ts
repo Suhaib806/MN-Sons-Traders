@@ -5,6 +5,7 @@ import path from "node:path";
 const testDbPath = path.join(process.cwd(), "data", "test-workflow.db");
 if (fs.existsSync(testDbPath)) fs.unlinkSync(testDbPath);
 process.env.EGG_DB_PATH = testDbPath;
+process.env.FORCE_LOCAL_SQLITE = "1";
 delete process.env.DATABASE_URL;
 delete process.env.POSTGRES_URL;
 

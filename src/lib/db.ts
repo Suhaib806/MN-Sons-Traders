@@ -59,12 +59,45 @@ export function verifyPasswordSync(password: string, storedHash: string): boolea
   return crypto.timingSafeEqual(derived, storedBuf);
 }
 
+let cachedDotEnv: Record<string, string> | null = null;
+
+export function readDotEnvVar(key: string): string {
+  const fromProc = process.env[key]?.trim();
+  if (fromProc) return fromProc;
+
+  if (cachedDotEnv === null) {
+    cachedDotEnv = {};
+    try {
+      const envPath = path.join(process.cwd(), ".env");
+      if (fs.existsSync(envPath)) {
+        const raw = fs.readFileSync(envPath, "utf8");
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) continue;
+          const eqIdx = trimmed.indexOf("=");
+          if (eqIdx <= 0) continue;
+          const k = trimmed.slice(0, eqIdx).trim();
+          let v = trimmed.slice(eqIdx + 1).trim();
+          if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+            v = v.slice(1, -1);
+          }
+          cachedDotEnv[k] = v.trim();
+        }
+      }
+    } catch {
+      // ignore if .env not readable
+    }
+  }
+  return cachedDotEnv[key] || "";
+}
+
 export function getPostgresUrl(): string | null {
+  if (process.env.FORCE_LOCAL_SQLITE === "1") return null;
   const url =
-    process.env.DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    process.env.POSTGRES_PRISMA_URL ||
-    process.env.SUPABASE_DB_URL ||
+    readDotEnvVar("DATABASE_URL") ||
+    readDotEnvVar("POSTGRES_URL") ||
+    readDotEnvVar("POSTGRES_PRISMA_URL") ||
+    readDotEnvVar("SUPABASE_DB_URL") ||
     "";
   const trimmed = url.trim();
   return trimmed.length > 0 ? trimmed : null;

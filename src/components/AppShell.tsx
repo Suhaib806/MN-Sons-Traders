@@ -56,7 +56,7 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, settings, loading, locale, setLocale, logout, canAccess } = useAuth();
+  const { user, settings, dbDialect, loading, locale, setLocale, logout, canAccess } = useAuth();
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -124,7 +124,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <p className="text-sm font-bold text-white truncate">
                 {settings?.business_name || "Egg Distribution ERP"}
               </p>
-              <p className="text-[11px] text-slate-400 truncate">PKR • PKT (UTC+5)</p>
+              <p className="text-[11px] text-slate-400 truncate">
+                PKR • {dbDialect === "postgres" ? "Cloud PostgreSQL" : "Local SQLite"}
+              </p>
             </div>
           </Link>
           <button

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { getDb, getPostgresUrl, hashPasswordSync, verifyPasswordSync } from "./db";
+import { getDb, getPostgresUrl, hashPasswordSync, readDotEnvVar, verifyPasswordSync } from "./db";
 import { timestampPKT } from "./pkt";
 
 export const SESSION_COOKIE_NAME = "egg_erp_session";
@@ -29,7 +29,7 @@ interface SignedSessionPayload {
 }
 
 function getSigningSecret(): string {
-  return process.env.AUTH_SECRET?.trim() || "mn-sons-egg-erp-session-secret-v1";
+  return readDotEnvVar("AUTH_SECRET") || "mn-sons-egg-erp-session-secret-v1";
 }
 
 function hashToken(token: string): string {

@@ -37,6 +37,7 @@ interface AuthContextValue {
   user: ClientUser | null;
   settings: ClientSettings | null;
   hasDemoData: boolean;
+  dbDialect: "postgres" | "sqlite" | null;
   loading: boolean;
   locale: Locale;
   setLocale: (loc: Locale) => void;
@@ -49,6 +50,7 @@ const AuthContext = createContext<AuthContextValue>({
   user: null,
   settings: null,
   hasDemoData: false,
+  dbDialect: null,
   loading: true,
   locale: "en",
   setLocale: () => {},
@@ -61,6 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<ClientUser | null>(null);
   const [settings, setSettings] = useState<ClientSettings | null>(null);
   const [hasDemoData, setHasDemoData] = useState(false);
+  const [dbDialect, setDbDialect] = useState<"postgres" | "sqlite" | null>(null);
   const [loading, setLoading] = useState(true);
   const [locale, setLocale] = useState<Locale>("en");
   const pathname = usePathname();
@@ -74,6 +77,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(data.user);
         setSettings(data.settings);
         setHasDemoData(Boolean(data.hasDemoData));
+        setDbDialect(data.dbDialect || null);
         if (data.settings?.language === "ur" || data.settings?.language === "en") {
           setLocale(data.settings.language);
         }
@@ -114,7 +118,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, settings, hasDemoData, loading, locale, setLocale, refresh, logout, canAccess }}
+      value={{ user, settings, hasDemoData, dbDialect, loading, locale, setLocale, refresh, logout, canAccess }}
     >
       {children}
     </AuthContext.Provider>
